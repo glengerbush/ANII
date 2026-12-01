@@ -15,6 +15,7 @@ Chat now includes up to 12 recent messages and proposal outcomes, within a 12,00
 - `search_tasks`: literal word search in task titles/notes; project ID and open/completed/blocked/all filters; up to 10 compact results, offset pagination.
 - `get_tasks`: details for up to 8 IDs; notes capped at 2,000 characters with a truncation flag.
 - `get_dependencies`: prerequisites/dependents for up to 8 IDs, 20 edges per direction with truncation flags.
+- `search_projects` / `search_profiles`: find project and user IDs by name, 20 results with offset pagination.
 - `search_chat_history`: older message snippets and proposal outcomes, up to 10 results with cursor pagination.
 
 Search uses bounded SQLite lexical `LIKE` queries, with literal wildcard escaping. This keeps the local schema and backup format simple; it is not semantic search, embeddings, or an FTS index. Each query intersects its words; the model can try alternative wording. Returned snippets center on matched text.
@@ -25,28 +26,32 @@ The application streams actual request/tool events, elapsed time, and any `delta
 
 ## Reviewable change sets
 
-Capture proposes this JSON shape; fields omitted here are optional/defaulted:
+Capture can create projects and tasks, edit existing tasks, and add/remove required dependencies. Editable fields are title, notes (`details`), duration, due date, remaining effort, lead time, project labels, start date/assignment, and open/completed state. Creator and audit timestamps remain app-managed.
 
 ```json
 {
-  "message": "Review these tasks and their required dependency.",
-  "clarification": false,
-  "tasks": [
-    {"ref": "new1", "title": "Prepare materials", "details": "", "projectId": null, "duration": "30m", "dueAt": null},
-    {"ref": "new2", "title": "Build the shelf"}
-  ],
-  "dependencies": [
-    {"task": "new1", "prerequisite": 42},
-    {"task": "new2", "prerequisite": "new1"},
-    {"task": 73, "prerequisite": "new2"}
-  ]
+  "message": "Create Renovation and update the shelf task.",
+  "projects": [{"ref": "renovation", "name": "Renovation"}],
+  "tasks": [{"ref": "prepare", "title": "Prepare materials", "projectIds": ["renovation"]}],
+  "updates": [{"id": 42, "changes": {
+    "title": "Build the shelf",
+    "projectIds": ["renovation"],
+    "schedule": {"startDate": "2026-12-01", "assigneeId": 1},
+    "remainingEffortMinutes": 90
+  }}],
+  "dependencies": [{"task": 42, "prerequisite": "prepare"}],
+  "removeDependencies": []
 }
 ```
 
-An endpoint is an existing numeric task ID verified by lookup, or a new task's local `ref`. `task` depends on `prerequisite`; all links are required. New/new, existing/new and new/existing directions work. Limits: 10 new tasks and 20 links. Ambiguous references should produce `clarification: true`, a concise question, and no changes.
+Omitted fields stay unchanged; null clears optional fields. `projectIds` replaces the complete label list; an empty list clears it. A schedule contains a start date and user ID; null `assigneeId` means Everyone. Null `schedule` means No one/unscheduled. Existing dates and assignments are preserved unless changed explicitly; newly assigned unscheduled tasks start today. Date-only scheduling defaults to the current user. Completion and assignment use the same Planning operations as manual edits.
 
-Nothing applies until **Accept changes**. ANII checks IDs, projects, duplicate links and cycles, checks again at acceptance, then creates all tasks and links atomically. Any failure rolls back the entire change set. Existing standalone proposals still work; accepting new changes does not alter previously accepted tasks except for explicitly proposed dependency links. Dismissing leaves tasks untouched.
+Existing numeric task IDs must be verified through task lookups. Project/user IDs come from supplied context or lookups; new project/task references are local strings. Dependency `task` depends on `prerequisite`; both can reference new or existing tasks. Limits per proposal: 10 projects, 10 new tasks, 20 edited tasks, 20 added links, and 20 removed links. Ambiguous requests produce a clarification with no changes. Truncated notes must not be reconstructed or appended to from partial text.
+
+Nothing applies until **Accept changes**. Web and Android show server-generated field changes, including before/after values. Older clients must reload/update before accepting version-3 proposals. ANII validates references, values, duplicate project names, and dependency cycles, then revalidates at acceptance. Existing task edits are rejected if their editable fields changed since the proposal was saved. Projects, task edits/creation, and dependency changes apply in one transaction; any failure rolls everything back. Dismissing leaves data untouched. Older standalone and task/dependency-only proposals remain supported.
 
 For transport/UI verification without a model, run `node tests/fixtures/ai/mock-llama.mjs` and point a disposable test database's AI server URL at `http://127.0.0.1:11435`. The fixture emits thinking, a lookup, a task/dependency proposal, and zero-concern plan checks. It is not evidence of live-model extraction quality.
+
+For project creation and task-edit review coverage, run `node tests/browser/ai-task-edits.cjs` against a disposable server on port 5197. It starts its own mock on port 11436 and verifies real lookups, streaming, before/after review, narrow-screen layout, old-client protection, and saved changes.
 
 API reference: [tested llama.cpp server](https://github.com/ggml-org/llama.cpp/blob/7fe450e19305b828c199d602c23a8337aaa1f03b/tools/server/README.md).

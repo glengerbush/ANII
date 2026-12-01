@@ -29,17 +29,26 @@ import org.json.JSONObject
                         val payload = runCatching { JSONObject(proposal.text("payload")) }.getOrDefault(JSONObject())
                         if (proposal.text("kind") == "task_changes") {
                             Text("Proposed changes", style = MaterialTheme.typography.titleSmall)
-                            payload.rows("tasks").forEach { task ->
-                                Text(task.text("title"), style = MaterialTheme.typography.titleMedium)
-                                if (task.text("details").isNotBlank()) Text(task.text("details"))
-                                Text(listOfNotNull(task.text("duration").ifBlank { null }, task.text("dueAt").ifBlank { null }?.let { "Due $it" }).joinToString(" · "), style = MaterialTheme.typography.bodySmall)
+                            if (payload.has("review")) {
+                                payload.rows("review").forEach { item ->
+                                    Text(item.text("heading"), style = MaterialTheme.typography.titleMedium)
+                                    item.optJSONArray("lines")?.let { lines ->
+                                        for (i in 0 until lines.length()) Text(lines.getString(i), style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }
+                            } else {
+                                payload.rows("tasks").forEach { task ->
+                                    Text(task.text("title"), style = MaterialTheme.typography.titleMedium)
+                                    if (task.text("details").isNotBlank()) Text(task.text("details"))
+                                    Text(listOfNotNull(task.text("duration").ifBlank { null }, task.text("dueAt").ifBlank { null }?.let { "Due $it" }).joinToString(" · "), style = MaterialTheme.typography.bodySmall)
+                                }
+                                fun taskName(ref: String): String = payload.optJSONObject("existingTasks")?.text(ref)?.ifBlank { null }
+                                    ?: payload.rows("tasks").find { it.text("ref") == ref }?.text("title") ?: "Task $ref"
+                                payload.rows("dependencies").forEach { edge -> Text("${taskName(edge.text("task"))} depends on ${taskName(edge.text("prerequisite"))}.", style = MaterialTheme.typography.bodySmall) }
                             }
-                            fun taskName(ref: String): String = payload.optJSONObject("existingTasks")?.text(ref)?.ifBlank { null }
-                                ?: payload.rows("tasks").find { it.text("ref") == ref }?.text("title") ?: "Task $ref"
-                            payload.rows("dependencies").forEach { edge -> Text("${taskName(edge.text("task"))} depends on ${taskName(edge.text("prerequisite"))}.", style = MaterialTheme.typography.bodySmall) }
                         } else { Text(payload.text("title"), style = MaterialTheme.typography.titleMedium); Text(payload.text("details"), style = MaterialTheme.typography.bodySmall) }
                         if (proposal.text("status") == "pending") Row {
-                            Button(onClick = { model.act("accept", mapOf("id" to proposal.optInt("proposal_id").toString())) }, enabled = !model.busy) { Text("Accept") }
+                            Button(onClick = { model.act("accept", mapOf("id" to proposal.optInt("proposal_id").toString(), "reviewVersion" to "3")) }, enabled = !model.busy) { Text("Accept") }
                             TextButton(onClick = { model.act("reject", mapOf("id" to proposal.optInt("proposal_id").toString())) }, enabled = !model.busy) { Text("Dismiss") }
                         } else Text(proposal.text("status"), style = MaterialTheme.typography.labelSmall)
                     }
