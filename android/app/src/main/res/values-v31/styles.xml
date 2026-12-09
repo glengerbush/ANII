@@ -1,5 +1,5 @@
 <resources>
-    <style name="Theme.ANII" parent="Theme.ANII.Base">
+    <style name="Theme.ANII" parent="Theme.ANII.Navigation">
         <item name="android:windowSplashScreenBackground">@color/launch_background</item>
     </style>
 </resources>
