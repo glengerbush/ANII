@@ -56,7 +56,7 @@ components:
 
 ANII’s established warm cream and teal identity, adapted to native Android planning. Compose Material 3 supplies typography, touch controls, sheets, and navigation. Content remains compact and practical, with flat task lists and restrained tonal selection.
 
-This document applies only to the Android app. MainActivity.kt owns its light/dark color mapping; the web design system remains separate. Native defaults are inherited from the installed Compose Material 3 version, not independently redefined here.
+This document applies only to the Android app. MainActivity.kt owns its light/dark color mapping. Launch resources mirror the ground colors before Compose starts, including Android 12+ splash and system bars; the web design system remains separate. Native defaults are inherited from the installed Compose Material 3 version, not independently redefined here.
 
 **Key Characteristics:**
 - Warm neutral grounds; teal actions and selection.

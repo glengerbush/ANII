@@ -32,3 +32,9 @@ A disposable in-memory fixture used 300 tasks (180 open, 120 completed), 20 queu
 The batching prototype matched the previous metadata exactly for all four selections. The committed tests cover both dependency directions, unselected tasks, duplicate input, per-task history limits, and query counts that stay bounded as selections grow. Timing varied with machine load, so the decision rests on query counts and equal results, not a claimed latency improvement.
 
 Filtering, full task search, clocks, placement reconciliation, and response shapes remain unchanged. No caching, pagination, new database adapter, or schema migration was needed.
+
+## Quick-add drafts
+
+Now uses one QuickAdd component for its empty and populated states. Submission waits for enhancement to initialize; typing before hydration is retained. The field clears only after an explicit successful action result. Network failures keep the draft and show feedback; no automatic mutation retry is attempted because an interrupted response may already have committed. A pending request locks editing and duplicate submissions. Drafts survive reload within the browser tab using session storage. Rejected native form submissions return the entered title for rendering without JavaScript.
+
+Regression: run `node tests/browser/quick-add.cjs` against a disposable server (`DATABASE_PATH=:memory: npm run dev -- --port 5197`) with Playwright available. It checks rejection, connection failure, retry, delayed responses, hydration, reload recovery, and the native form fallback.

@@ -15,7 +15,7 @@ Use the server's address on your phone's network, not `localhost` (which means t
 - Native date pickers and a compact month/week calendar with a day agenda; tap an empty date to search and assign a task.
 - Capture supports messages, AI proposals, acceptance/dismissal, retry, and deletion. Plan checks remain available in Now.
 - Share text from other Android apps to create a task; task mutations provide haptic feedback.
-- System light/dark appearance, large touch targets, retained list positions, and Android back navigation.
+- System light/dark appearance from the launch window and Android 12+ splash onward, large touch targets, retained list positions, and Android back navigation.
 
 A connection is required to load and change tasks. Failed mutations are not silently queued or automatically retried. Server administration (AI configuration, backup/restore, export) remains available through the browser link in Settings. All task changes go through the same server actions as the web app.
 
