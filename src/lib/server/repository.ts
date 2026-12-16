@@ -16,7 +16,7 @@ export type TaskView = {
   project_ids: number[]; project_names: string[];
   remaining_effort_minutes:number|null; lead_time_days:number;
   duration_bucket: string | null; due_at: string | null; created_at: string; updated_at: string; completed_at: string | null;
-  blocked: number; section?: 'focus' | 'also'; position?: number; start_date:string|null; assignee_id:number|null; assignee_name:string|null;
+  otherQueueOwner?:string; blocked: number; section?: 'focus' | 'also'; position?: number; start_date:string|null; assignee_id:number|null; assignee_name:string|null;
 };
 const sqlite = database.sqlite;
 export const DEFAULT_PROFILE_ID = 1;
@@ -86,9 +86,14 @@ function placementViews(placements:Placement[],db:Sqlite):Array<TaskView&{queued
 export function getNow(date:string|undefined=undefined,db:Sqlite=sqlite,profileId=fallbackProfileId(db)):TaskView[]{
   return placementViews(new Planning(db).view(profileId,date).now,db);
 }
+export function withQueueOwners<T extends TaskView>(tasks:T[],profileId:number,date:string,db:Sqlite=sqlite){
+  const owners=new Planning(db).otherQueueOwners(profileId,date);
+  return tasks.map(task=>({...task,otherQueueOwner:owners.get(task.id)}));
+}
 export function getOrderedBacklog(filters:Parameters<typeof getBacklog>[0]={},db:Sqlite=sqlite,profileId=fallbackProfileId(db),date?:string){
   const visible=new Set(getBacklog(filters,db).map(task=>task.id));
-  return placementViews(new Planning(db).view(profileId,date).backlog.filter(p=>visible.has(p.taskId)),db);
+  const day=date??today(db);
+  return withQueueOwners(placementViews(new Planning(db).view(profileId,day).backlog.filter(p=>visible.has(p.taskId)),db),profileId,day,db);
 }
 export function moveBacklog(taskId:number,anchorId:number,edge:'before'|'after',group:'queued'|'unqueued',date:string|undefined=undefined,db:Sqlite=sqlite,profileId=fallbackProfileId(db)){
   new Planning(db).moveBacklog(profileId,taskId,anchorId,edge,group,date);
@@ -294,15 +299,16 @@ export function importData(raw:unknown,db:Sqlite=sqlite){
 export function eventsFor(taskId:number,db:Sqlite=sqlite){return db.prepare(`SELECT * FROM events WHERE entity_type='task' AND entity_id=? ORDER BY id DESC LIMIT 20`).all(taskId);}
 export function getDueOutsidePlan(date=today(),db:Sqlite=sqlite,profileId=fallbackProfileId(db),calendarDate=date):TaskView[]{
   const plannedIds=getNow(date,db,profileId).map(task=>task.id);
-  return taskViews(db.prepare(`${taskSelect} WHERE t.state='open' AND t.due_at IS NOT NULL AND t.due_at<>'' AND t.due_at<?
-    AND t.id NOT IN (SELECT value FROM json_each(?)) ORDER BY t.due_at,t.id`).all(shiftDate(calendarDate,1),JSON.stringify(plannedIds)) as TaskRow[]);
+  return withQueueOwners(taskViews(db.prepare(`${taskSelect} WHERE t.state='open' AND t.due_at IS NOT NULL AND t.due_at<>'' AND t.due_at<?
+    AND t.id NOT IN (SELECT value FROM json_each(?)) ORDER BY t.due_at,t.id`).all(shiftDate(calendarDate,1),JSON.stringify(plannedIds)) as TaskRow[]),profileId,date,db);
 }
 export function getStartWarnings(date=today(),db:Sqlite=sqlite,profileId=fallbackProfileId(db),calendarDate=date){
   const settings=getSettings(db);const tasks=taskViews(db.prepare(taskSelect).all() as TaskRow[]);
   const edges=db.prepare('SELECT task_id,prerequisite_task_id FROM dependencies').all() as DeadlineEdge[];
   const plannedIds=new Set(getNow(date,db,profileId).map(task=>task.id));
   const capacity=Number(settings.daily_capacity_minutes??480);const buffer=Number(settings.deadline_buffer_days??2);
-  return forecastDeadlines(tasks,edges,calendarDate,Number.isFinite(capacity)?Math.max(0,capacity):0,Number.isInteger(buffer)&&buffer>=0&&buffer<=365?buffer:2).map(warning=>({...warning,planned:plannedIds.has(warning.taskId)}));
+  const owners=new Planning(db).otherQueueOwners(profileId,date);
+  return forecastDeadlines(tasks,edges,calendarDate,Number.isFinite(capacity)?Math.max(0,capacity):0,Number.isInteger(buffer)&&buffer>=0&&buffer<=365?buffer:2).map(warning=>({...warning,planned:plannedIds.has(warning.taskId),otherQueueOwner:owners.get(warning.taskId)}));
 }
 export function buildSanityContext(date=today(),db:Sqlite=sqlite,profileId=fallbackProfileId(db),calendarDate=date){
   const settings=getSettings(db);const plan=getNow(date,db,profileId);const dueOutsidePlan=getDueOutsidePlan(date,db,profileId,calendarDate);

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { deserialize } from '$app/forms';
   import { captureTaskPosition, refreshTask } from '$lib/task-scroll';
+  import QueueOwner from './QueueOwner.svelte';
   import { tick, onMount, onDestroy } from 'svelte';
   import { TaskAutosave, taskDraft, taskDraftKey, draftFields, type SaveState, type TaskDraft } from '$lib/task-autosave';
   import { getTaskSaves } from '$lib/task-save-context';
@@ -190,7 +191,10 @@
     {#if drag}<button type="button" class="drag-handle" class:active={drag.active} disabled={drag.disabled} data-drag-handle={task.id} aria-label={`Drag ${task.title}`} aria-pressed={drag.active} aria-describedby={drag.instructionsId??'drag-instructions'} onpointerdown={drag.onpointerdown} onpointermove={drag.onpointermove} onpointerup={drag.onpointerup} onpointercancel={drag.onpointercancel} onkeydown={drag.onkeydown}><span aria-hidden="true">⠿</span></button>{/if}
       {#if mode==='queue'&&planningControls}<form method="POST" action="?/section"><input type="hidden" name="profileId" value={profileId}>{#if planDate}<input type="hidden" name="planDate" value={planDate}>{/if}<input type="hidden" name="id" value={task.id}><input type="hidden" name="section" value="focus"><button class="secondary compact-action" disabled={actionBusy||task.section==='focus'}>Focus</button></form>{/if}
     </div>{/if}
-    {#if nowAction}<div class="now-add-control"><form method="POST" action={nowAction} onsubmit={toggleNow}><input type="hidden" name="profileId" value={profileId}>{#if planDate}<input type="hidden" name="planDate" value={planDate}>{/if}<input type="hidden" name="taskId" value={task.id}><input type="hidden" name="planned" value={inNow?'false':'true'}><button class="secondary compact-action now-toggle" disabled={planBusy||drag?.disabled} aria-label={inNow?`Unqueue ${task.title}`:`Queue up ${task.title}`} aria-pressed={inNow} aria-busy={planBusy} title={inNow?'Unqueue':'Queue up'}>{planBusy?(inNow?'Unqueuing…':'Queuing…'):inNow?'Queued up':'Queue up'}</button></form><span class="sr-only" role="status">{planFeedback}</span></div>{/if}
+    {#if nowAction}<div class="now-add-control">
+      {#if task.otherQueueOwner}<QueueOwner name={task.otherQueueOwner} />
+      {:else}<form method="POST" action={nowAction} onsubmit={toggleNow}><input type="hidden" name="profileId" value={profileId}>{#if planDate}<input type="hidden" name="planDate" value={planDate}>{/if}<input type="hidden" name="taskId" value={task.id}><input type="hidden" name="planned" value={inNow?'false':'true'}><button class="secondary compact-action now-toggle" disabled={planBusy||drag?.disabled} aria-label={inNow?`Unqueue ${task.title}`:`Queue up ${task.title}`} aria-pressed={inNow} aria-busy={planBusy} title={inNow?'Unqueue':'Queue up'}>{planBusy?(inNow?'Unqueuing…':'Queuing…'):inNow?'Queued up':'Queue up'}</button></form><span class="sr-only" role="status">{planFeedback}</span>{/if}
+    </div>{/if}
     <form method="POST" action={stateAction} class="completion-form">{#if profileId}<input type="hidden" name="profileId" value={profileId}>{/if}{#if planDate}<input type="hidden" name="planDate" value={planDate}>{/if}<input type="hidden" name="id" value={task.id}><input type="hidden" name="state" value={task.state==='completed'?'open':'completed'}><label class="completion-hitbox" title={task.state==='completed'?`Mark ${task.title} incomplete`:`Complete ${task.title}`}><input class="completion-checkbox" type="checkbox" disabled={actionBusy} checked={task.state==='completed'} aria-label={task.state==='completed'?`Mark ${task.title} incomplete`:`Complete ${task.title}`} onchange={complete}></label></form>
     {#if open&&draft}
       <div class="task-title title-editor">

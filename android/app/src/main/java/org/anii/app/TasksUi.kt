@@ -2,6 +2,8 @@
 package org.anii.app
 
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -20,6 +22,12 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import org.json.JSONObject
+
+@Composable
+fun QueueOwner(name: String) {
+    Text("$name's queue", style = MaterialTheme.typography.labelLarge,
+        color = if (isSystemInDarkTheme()) Color(0xFF83B9E2) else Color(0xFF205EA6))
+}
 
 private data class TaskRow(val key: String, val label: String = "", val task: Task? = null, val chore: JSONObject? = null)
 @Composable fun TasksScreen(model: AppModel, snapshot: Snapshot) {
@@ -131,7 +139,10 @@ private data class TaskRow(val key: String, val label: String = "", val task: Ta
                     ListItem(
                         modifier = Modifier.animateItem().combinedClickable(onClick = { selected = task }, onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); menu = task }),
                         headlineContent = { Text(task.title, textDecoration = if (task.completed) TextDecoration.LineThrough else null) },
-                        supportingContent = { val detail = listOfNotNull(task.duration.ifBlank { null }, task.dueDate.ifBlank { null }?.let { "Due $it" }, if (queued && !isNow && !task.completed) "Queued up" else null).joinToString(" · "); if (detail.isNotEmpty()) Text(detail) },
+                        supportingContent = { val detail = listOfNotNull(task.duration.ifBlank { null }, task.dueDate.ifBlank { null }?.let { "Due $it" }, if (queued && !isNow && !task.completed) "Queued up" else null).joinToString(" · "); Column {
+                            if (detail.isNotEmpty()) Text(detail)
+                            if (!isNow && task.otherQueueOwner.isNotEmpty()) QueueOwner(task.otherQueueOwner)
+                        } },
                         leadingContent = { Checkbox(task.completed, { action(task, TaskChange.complete(task.id, !task.completed)) }, modifier = Modifier.semantics { contentDescription = if (task.completed) "Reopen ${task.title}" else "Complete ${task.title}" }, enabled = !model.busy) },
                         trailingContent = { IconButton(onClick = { menu = task }, enabled = !model.busy) { Icon(Icons.Outlined.MoreVert, "Actions for ${task.title}") } },
                         colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.background))
@@ -152,7 +163,8 @@ private data class TaskRow(val key: String, val label: String = "", val task: Ta
                 TextButton(onClick = { menu = null; selected = task }) { Text("Edit task") }
                 if (!task.completed) {
                     val queued = task.queued || task.id in planned || isNow
-                    TextButton(onClick = { run(TaskChange.queue(task.id, !queued)) }) { Text(if (queued) "Unqueue for today" else "Queue up") }
+                    if (task.otherQueueOwner.isNotEmpty()) QueueOwner(task.otherQueueOwner)
+                    else TextButton(onClick = { run(TaskChange.queue(task.id, !queued)) }) { Text(if (queued) "Unqueue for today" else "Queue up") }
                     if (isNow) TextButton(onClick = { run(TaskChange.focus(task.id, task.section != "focus")) }) { Text(if (task.section == "focus") "Move to Queue" else "Move to Focus") }
                     model.taskLocation?.let { location ->
                         listOf(-1 to "Move up", 1 to "Move down").forEach { (delta, label) ->

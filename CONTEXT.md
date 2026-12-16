@@ -20,6 +20,8 @@ A profile’s personal ordering of the full unfinished Backlog, with queued-up t
 
 A task included in the current profile’s Now view, whether in Focus or Queue. “Queue up” adds it to Now and places it at the bottom of the queued-up Backlog group, directly above unqueued tasks. It assigns unassigned work to the current profile, preserves assignment to that profile, and changes assignment to Everyone when the task belonged to another profile. Everyone stays shared. Queue up advances a future start date to today and clears only the acting profile’s daily dismissal.
 
+When a task is visible in another profile’s personal Now queue, the app replaces “Queue up” with a read-only label such as “Sam’s queue”. Change the assignment explicitly to share or transfer it. Future tasks and tasks the assignee dismissed today still offer “Queue up”.
+
 ## Unqueue
 
 A profile-specific dismissal that moves a task to the top of that profile’s unqueued Backlog group and hides it from Now for the current calendar date. Its shared Schedule remains unchanged.

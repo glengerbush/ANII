@@ -80,10 +80,16 @@ import org.json.JSONObject
             val concerns = result.rows("concerns")
             if (concerns.isEmpty() && result.rows("dueTasks").isEmpty() && result.rows("startWarnings").isEmpty()) Text("No concerns found.")
             fun resolve(id: Int, choice: String) { model.act("concern", mapOf("taskId" to id.toString(), "choice" to choice)) { model.checkResult = null } }
-            result.rows("dueTasks").forEach { task -> Text(task.text("title")); TextButton(onClick = { resolve(task.getInt("id"), "Add") }, enabled = !model.busy) { Text("Queue up") } }
+            result.rows("dueTasks").forEach { task ->
+                Text(task.text("title"))
+                if (task.text("otherQueueOwner").isNotEmpty()) QueueOwner(task.text("otherQueueOwner"))
+                else TextButton(onClick = { resolve(task.getInt("id"), "Add") }, enabled = !model.busy) { Text("Queue up") }
+            }
             result.rows("startWarnings").forEach { task ->
                 Text(task.text("title")); Text("Due ${task.text("dueAt")} · Start by ${task.text("startBy", "now")}", style = MaterialTheme.typography.bodySmall)
-                if (task.optBoolean("planned")) Text("Already in Now") else TextButton(onClick = { resolve(task.getInt("taskId"), "Start") }, enabled = !model.busy) { Text("Queue up") }
+                if (task.optBoolean("planned")) Text("Already in Now")
+                else if (task.text("otherQueueOwner").isNotEmpty()) QueueOwner(task.text("otherQueueOwner"))
+                else TextButton(onClick = { resolve(task.getInt("taskId"), "Start") }, enabled = !model.busy) { Text("Queue up") }
             }
             concerns.forEach { concern ->
                 Text(concern.text("observation"), style = MaterialTheme.typography.titleMedium); Text(concern.text("reason"))

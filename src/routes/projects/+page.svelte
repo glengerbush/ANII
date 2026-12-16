@@ -1,5 +1,6 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
+  import QuickAdd from '$lib/components/QuickAdd.svelte';
   import ProjectEditor from '$lib/components/ProjectEditor.svelte';
   import { durationEstimateLabel, projectTone } from '$lib/presentation/task';
   let {data,form}=$props();
@@ -23,7 +24,7 @@
 {/snippet}
 <section class="page wide">
   <header class="page-header"><div><p class="eyebrow">Labels that gather related tasks</p><h1>Projects</h1></div></header>
-  {#if form?.error}<p class="notice error" role="alert">{form.error}</p>{/if}
+  {#if form?.error&&form?.projectName===undefined}<p class="notice error" role="alert">{form.error}</p>{/if}
   {#if data.projects.length}
     <div class="card-grid">
       {#each data.projects as project (project.id)}
@@ -37,7 +38,7 @@
       <div class="card-grid">{#each data.completedProjects as project (project.id)}{@render projectCard(project)}{/each}</div>
     </details>
   {/if}
-  <form method="POST" action="?/create" class="quick-add"><label for="project-name">New project</label><input id="project-name" name="name" required placeholder="Project name"><button>Create</button></form>
+  <QuickAdd project initialTitle={form?.projectName} error={form?.projectName!==undefined?form.error:undefined} />
 </section>
 
 <style>
@@ -48,6 +49,8 @@
   .completed-projects[open] > summary .hide-label { display: inline; }
   .project-completed-date { margin: 0; color: var(--muted); font-size: .85rem; }
 
+  /* Contain elevated card links and pencils below the sticky creation form. */
+  .card-grid { isolation: isolate; }
   .project-card { position: relative; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
   .project-card-heading { position: relative; display: flex; align-items: center; gap: .25rem; min-width: 0; }
   .project-card-link { position: absolute; inset: 0; z-index: 1; border-radius: 8px; }

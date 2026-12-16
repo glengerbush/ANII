@@ -25,7 +25,7 @@ data class Task(
     val section: String = "", val projects: Set<Int> = emptySet(), val details: String = "",
     val duration: String = "", val dueDate: String = "", val effortMinutes: Int? = null,
     val leadTimeDays: Int = 0, val schedule: Schedule? = null, val assigneeName: String = "",
-    val creatorId: Int? = null, val blocked: Boolean = false
+    val creatorId: Int? = null, val blocked: Boolean = false, val otherQueueOwner: String = ""
 ) {
     constructor(raw: JSONObject) : this(
         id = raw.getInt("id"), title = raw.text("title"), completed = raw.text("state") == "completed",
@@ -34,7 +34,8 @@ data class Task(
         effortMinutes = if (raw.isNull("remaining_effort_minutes")) null else raw.getInt("remaining_effort_minutes"),
         leadTimeDays = raw.optInt("lead_time_days"), schedule = raw.text("start_date").takeIf { it.isNotBlank() }?.let {
             Schedule(it, if (raw.isNull("assignee_id")) Assignment.Everyone else Assignment.Person(raw.getInt("assignee_id")))
-        }, assigneeName = raw.text("assignee_name"), creatorId = if (raw.isNull("creator_id")) null else raw.getInt("creator_id"), blocked = raw.optInt("blocked") > 0
+        }, assigneeName = raw.text("assignee_name"), creatorId = if (raw.isNull("creator_id")) null else raw.getInt("creator_id"), blocked = raw.optInt("blocked") > 0,
+        otherQueueOwner = raw.text("otherQueueOwner")
     )
     val startDate get() = schedule?.startDate ?: ""
     val assignment get() = schedule?.assignment ?: Assignment.NoOne

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import QueueOwner from '$lib/components/QueueOwner.svelte';
   import QuickAdd from '$lib/components/QuickAdd.svelte';
   import ChoreDueList from '$lib/components/ChoreDueList.svelte';
   import { enhance, deserialize } from '$app/forms';
@@ -187,11 +188,13 @@
           <article>
             <strong>{task.title}</strong>
             <p>{task.due_at!.slice(0,10)<data.calendarDate?'Overdue':'Due today'} · {task.due_at}{task.duration_bucket?` · ${task.duration_bucket}`:''}{task.blocked?' · Blocked by an unfinished prerequisite':''}</p>
+            {#if task.otherQueueOwner}<QueueOwner name={task.otherQueueOwner} />{:else}
             <form method="POST" use:enhance={resolveConcern} action="?/concern">
               <input type="hidden" name="taskId" value={task.id}><input type="hidden" name="choice" value="Add">
               <input type="hidden" name="planDate" value={data.date}><input type="hidden" name="profileId" value={data.activeProfile.id}>
               <button class="secondary" disabled={resolvingConcern||checking}>Queue up</button>
             </form>
+            {/if}
           </article>
         {/each}
       {:else}<p>No unfinished tasks due today or overdue are missing from this plan.</p>{/if}
@@ -209,6 +212,7 @@
           {#if warning.prerequisites.length}<p>Includes unfinished prerequisites: {warning.prerequisites.map((task:any)=>task.title).join(', ')}.</p>{/if}
           {#if warning.incompleteEstimates.length}<p>Incomplete estimates: {warning.incompleteEstimates.join(', ')}. Allow more time; update task estimates.</p>{/if}
           {#if warning.planned}<p>Already in Now. Check that enough time is allocated.</p>
+          {:else if warning.otherQueueOwner}<QueueOwner name={warning.otherQueueOwner} />
           {:else}
             <form method="POST" use:enhance={resolveConcern} action="?/concern">
               <input type="hidden" name="taskId" value={warning.taskId}><input type="hidden" name="choice" value="Start">

@@ -39,6 +39,18 @@ export class Planning {
     this.db.prepare('INSERT INTO events(entity_type,entity_id,event_type,data) VALUES(?,?,?,?)').run(entity,id,name,JSON.stringify(data));
   }
   private profiles() {return (this.db.prepare('SELECT id FROM profiles ORDER BY id').all() as {id:number}[]).map(p=>p.id);}
+  /** Only personal, currently visible schedules have an exclusive queue owner.
+   * Read the schedule and daily dismissal directly, even before that profile opens Now. */
+  otherQueueOwners(profileId:number,date=this.date()) {
+    const rows=this.db.prepare(`SELECT s.task_id,p.name FROM task_schedules s
+      JOIN tasks t ON t.id=s.task_id JOIN profiles p ON p.id=s.assignee_id
+      WHERE t.state='open' AND s.assignee_id<>? AND s.start_date<=?
+        AND NOT EXISTS(SELECT 1 FROM task_day_hides h
+          WHERE h.task_id=s.task_id AND h.profile_id=s.assignee_id AND h.hide_date=?)`
+    ).all(profileId,date,date) as {task_id:number;name:string}[];
+    return new Map(rows.map(row=>[row.task_id,row.name]));
+  }
+
   private rows(profileId:number,date:string):PlacementRow[] {
     return this.db.prepare(`SELECT p.*,t.state,s.start_date,
       CASE WHEN t.state='open' AND s.start_date<=? AND (s.assignee_id=? OR s.assignee_id IS NULL)
