@@ -12,7 +12,13 @@ App snapshots run on startup and hourly, reusing the current UTC day's filename.
 
 ## Export and restore
 
-Use **Settings → Backup & restore** to export JSON, create a backup, or restore a supported JSON/SQLite file up to 10 MB. Both restore flows require typing `RESTORE`, validate the input, and retain a verified recovery snapshot before replacing data. The success message names that snapshot. Failed validation, backup, or transactional insertion leaves existing data unchanged.
+Use **Settings → Backup & restore** to export JSON, create a backup, or restore a supported JSON/SQLite file up to 64 MB (64,000,000 bytes). Both restore flows require typing `RESTORE`, validate the input, and retain a verified recovery snapshot before replacing data. The success message names that snapshot. Failed validation, backup, or transactional insertion leaves existing data unchanged.
+
+Restore rejects missing primary keys and invalid completion dates. If validation fails, use an intact export. Assigning fresh IDs by hand can attach existing schedules or history to the wrong Task.
+
+Uploads stream to a private temporary directory. SQLite files are read-only and JSON rows are staged on disk. Allow free temporary space for the upload and parsed rows, plus database space for the recovery copy and transaction log. The Node request limit is `66M` to include form fields. Configure any reverse proxy to allow that request size. For larger databases, use the stopped-server recovery procedure below.
+
+Settings shows the last verified automatic snapshot. A failed automatic backup leaves the previous daily snapshot intact and retries after one minute, doubling the delay up to one hour. Check the server log, free disk space and permissions if Settings warns of failures or no verified snapshot within two hours. Restore always requires a separate verified recovery copy.
 
 To migrate installations, export from the old app, stop it, deploy the new app with a fresh volume, and restore through Settings. Retain the old data as a fallback. Recheck the restored AI server URL and other server-specific settings.
 

@@ -1,6 +1,50 @@
 # Offline planning in ANII
 
-Proposed specification · 2026-12-16 · Web/PWA and native Android
+Implementation and release checks · 2026-12-17 · Web/PWA and native Android
+
+## Getting started
+
+Use the production build over HTTPS or localhost. Open the installed PWA online and wait for **Synced**. On [Android](android.md), connect to an updated server and wait for the same indicator. The Vite development server does not install the service worker. Devices keep a copy of the shared plan. Only use offline sync on trusted devices.
+
+Tap the sync indicator for the last successful sync, pending edits, retry, export and conflict review. When the server database changes, both clients verify that the plan and pending edits still match the reset confirmation. If anything changed, review the current edits before resetting. Save or export unsynced work before clearing site data or uninstalling. If the server is restored or replaced, export pending work before resetting the device copy. Exports are readable JSON for recovery and can contain private task text.
+
+If a download arrives before an upload receipt, the item appears once and stays pending until the server confirms it. If an old offline Project link matches more than one Project after sync, reopen the Project from the list before saving.
+
+Browser drafts follow a Task through its first sync. Each edit has its own recovery key. A save in another tab can only clear the revision it saved. If several unsaved drafts remain, reopen the Task after saving the first to review the next. If the plan changes, refresh before editing. **Sync status → Export older drafts** appears when this browser holds drafts from another plan or an older version that saved only a numeric ID. The browser keeps those drafts separate so they cannot overwrite an unrelated Task. The export is a local JSON file for manual recovery.
+
+When two people edit different Task fields, both edits survive. If they change the same field differently, review the conflict. An intervening completion and reopening requires review even when an earlier offline edit has already synced. Queue up keeps the day you acted on, so reconnecting tomorrow preserves tomorrow’s dismissals.
+
+When you switch Profiles in another tab, Quick add, Backlog and Project drafts stay in their original tab. If the Profile changed while you typed, review the displayed Profile and submit again. Open Task editors refresh untouched fields when switching Profiles. Unsaved Task edits stay locked to the original Profile until you switch back.
+
+Check plan, direct forms and sync all check ownership when applying Queue up. If another Profile queued a Task first, review keeps that person’s queue intact. You can discard your change or wait until the Task is available. Retrying after the owner dismisses it shares it with Everyone and respects that day’s dismissal.
+
+If another person changes the Task while your Completion is pending, the open Task stays visible for review. This also applies when you queued, labeled or edited the Task first.
+
+Project history keeps the day you marked a Project complete, even if it syncs later. Existing entries keep their original timestamps. Additions to the same Project sync in order, so a blocked link can delay the next addition.
+
+A disputed Project deletion or completion leaves the server version visible. Review the latest Project before confirming again. Reopen a completed Project to add or link Tasks. You can still edit and remove existing Tasks.
+
+If an open Project is deleted elsewhere, ANII returns to Projects. A conflicting rename compares the original name you saw with the latest server name, even after a refresh. Project links wait for pending Project creation across multiple uploads.
+
+If a Project is deleted or completed before a new Task syncs, open **Sync status**. Choose **Save without project** or **Save in project** and select an active Project. The same Task keeps its pending edits and queue actions. A destination must be active both when the creation replays and in the current plan. Sync a newly reopened Project before choosing it.
+
+If sync flags a change over 1 MB, the device keeps it for review. The limit includes both the original and edited values. Shorten the notes in **Edit result** and choose **Keep mine**, or export your pending changes before choosing **Use server**. Independent changes continue syncing.
+
+A Chore draft stays attached to the same Chore through first sync. If two people rename it, use **Edit result** to choose a title and **Keep mine** to save the correction.
+
+A Schedule editor keeps the original date and assignee while open. If either changes before you save, reopen the editor to check the new Schedule. If it changes after your local save, use **Sync status** to review the conflict. When a recipient has since hidden the Task for the day, **Use server** keeps the dismissal and **Keep mine** restores visibility for the assignment day.
+
+A failed prerequisite replacement leaves the original prerequisite in place. **Keep mine** becomes available when the replacement is valid. A deleted destination for an ordered move or a newer Chore turn can make a retry impossible. Use the server version and make a fresh change if needed.
+
+When two devices independently create the same Project name, choose the existing active Project to move your pending additions there, or edit the name to keep both. Reuse is unavailable for pending removals, reordering, renames, completion or deletion. Discarding the local Project keeps the Tasks without that label. If you already renamed the draft, confirm its final name once. The linked Tasks then sync under that name.
+
+If another device deletes a Task you edited offline, **Save as new** shows the latest draft from all pending edits. If several Profiles contributed or the original Profile was removed, choose the creator of the new Task. For a single current author you can edit the proposed result before saving. One decision creates one Task. Compatible pending actions, such as Queue up or adding a Project, follow the new Task. Check sync status for actions that need a separate decision, including deletion, completion and moves. Previously synced relationships and assignments stay with the deleted Task.
+
+The clients share a [planner](../src/lib/offline/engine.ts) and [sync v1](sync-v1.md). The browser stores a transactional IndexedDB snapshot and outbox, and Android stores the same data per URL in SQLite. Each view is rebuilt from these two inputs. Web Locks coordinate tabs when available. Android uses WorkManager for background retries. Both retry while open.
+
+## Verification
+
+Use a disposable server with `DATABASE_PATH=:memory: npm run build` followed by `DATABASE_PATH=:memory: ORIGIN=http://127.0.0.1:5197 PORT=5197 node build`. Run `npm test` for domain and protocol coverage. With Playwright and its browsers available, run `node tests/browser/offline.cjs` and `BROWSER=webkit node tests/browser/offline.cjs`. Run the [Android tests](android.md) against the same server. These tests write sample data. Keep physical device, storage pressure and update qualification separate from automated coverage.
 
 ## What a person can rely on
 
@@ -30,9 +74,9 @@ Shared work is as fresh as the last sync. Use the same domain rules as online, i
 - **Android** — Use Room/SQLite for the same state and operations, exposed as observable screen data. Replace network-only reads in `AppModel` and intercept writes at the task/other command boundaries. Use WorkManager with a network constraint plus foreground sync. Exclude replicas, pending commands and device identity from automatic backup/restore. Never transmit an old outbox to an edited server URL.
 - **Partitioning** — Namespace storage by canonical server identity and database generation. Store shared records once and scope placements, hides, history and drafts to their original profiles as appropriate. ANII profiles are planning perspectives, not authentication. A device with a local replica can read shared data while disconnected. Explain this on initial enablement. Do not replicate secrets or unrelated server configuration.
 - **Server** — Keep SQLite authoritative. Introduce stable public IDs for offline-created entities alongside existing numeric keys. Backfill once, including profiles and relationship references. Use a server-issued monotonically increasing sequence for changes and opaque record revisions. Device timestamps never decide a winner. Record all mutation paths, including existing web/mobile actions, AI acceptance, profile deletion and generated chore occurrences, in the same transaction as their change feed entries. Retain existing domain validators and the restore gate.
-- **Durability** — Store a confirmed base, an ordered outbox and a projected view. Apply downloaded changes to the base, then replay unresolved local intentions to form the view. Never replace dirty rows with a fresh snapshot. Multiple browser tabs share one transactional outbox with short renewable worker leases and change notifications. Server deduplication remains mandatory even with a lease.
+- **Durability** — Store a confirmed base, an ordered outbox and a projected view. Apply downloaded changes to the base, then replay unresolved local intentions to form the view. Never replace dirty rows with a fresh snapshot. Multiple browser tabs share one transactional outbox with Web Locks where supported and change notifications. Server deduplication remains mandatory even with a lease.
 
-### Proposed sync contract
+### Sync contract
 
 | Exchange | Required behavior |
 | --- | --- |

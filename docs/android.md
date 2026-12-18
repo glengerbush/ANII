@@ -1,6 +1,6 @@
 # Android
 
-ANII for Android is a Kotlin/Jetpack Compose client, not a WebView. Install `ANII-<version>.apk` from the GitHub release on Android 8.0 or later. Update your server to **0.7.0 or later** first.
+ANII for Android is a Kotlin/Jetpack Compose client, not a WebView. Install `ANII-<version>.apk` from the GitHub release on Android 8.0 or later. For offline planning, update both the server and Android app to a build with sync v1.
 
 On first launch enter the server root, such as `https://anii.example.com` or `http://192.168.1.20:3000`. The device saves it only after a successful connection. **Settings → Edit server URL** changes it. App restarts, upgrades signed with the same key, and ordinary connection failures preserve the address. Android backup/device transfer includes the connection preference; clearing app storage removes it, and backup restoration depends on the device and backup provider.
 
@@ -12,12 +12,17 @@ Use the server's address on your phone's network, not `localhost` (which means t
 - Chores use native schedule editors with presets, custom intervals, day/month filters, assignments, and ordered rotation. Due chores appear between Focus and Queue in Now; completing clears accrued counts and rotates once. Update web and Android together for Chores support.
 - Native task sheets edit details, effort, dates, schedule, projects, dependencies, and history.
 - Long-press task actions queue/unqueue, move between Focus and Queue, and reorder.
-- Native date pickers and a compact month/week calendar with a day agenda; tap an empty date to search and assign a task.
+- The week or month grid scrolls with the selected day's tasks. Tap an empty date to search and assign a task.
 - Capture supports messages, AI proposals, acceptance/dismissal, retry, and deletion. Plan checks remain available in Now.
+- Capture keeps one draft while browsing messages. Each draft belongs to its server, plan generation and profile. Sending clears only the acknowledged version. Open **Sync status** to export pending changes and Capture drafts for that server, including drafts from a previous plan or removed profile.
+- Task details and Calendar restore the selected task, unsaved fields and original schedule when Android recreates the activity. A changed schedule requires a new review before saving. Calendar search uses the schedule observed when the picker opened for direct taps and the assignment menu, including after a background sync.
+- Check plan suggestions expire when the plan, profile, day or task changes. Refresh and run **Check plan** again to review current suggestions.
 - Share text from other Android apps to create a task; task mutations provide haptic feedback.
 - System light/dark appearance from the launch window and Android 12+ splash onward, large touch targets, retained list positions, and Android back navigation.
 
-A connection is required to load and change tasks. Failed mutations are not silently queued or automatically retried. Server administration (AI configuration, backup/restore, export) remains available through the browser link in Settings. All task changes go through the same server actions as the web app.
+Wait for **Synced** once per server. Then the planning screens work from SQLite, even after a restart. The sync indicator opens pending work, retry, conflict review and export. Unsent changes stay with their original server URL and profile. Editing the URL keeps the previous local copy. Returning to that URL resumes its sync. Uninstalling or clearing app storage removes all local edits. The plan, device identity and drafts are excluded from Android backup.
+
+Foreground sync and a network-constrained WorkManager job retry saved changes. Resolving a conflict schedules background sync when it leaves work ready to send. AI actions and server administration require a connection. Older servers continue in online-only mode. See [offline planning](offline.md).
 
 ## Release signing: one-time setup
 
@@ -43,9 +48,10 @@ The release workflow builds/tests/lints the APK and verifies its signature befor
 
 ## Build and test
 
-Requires JDK 17, Android SDK Platform 35 / Build Tools 35.0.0. Gradle is pinned by the checked-in wrapper. Android version name/code derive from the root `package.json`; bump it once for both clients.
+Requires Node.js with npm, JDK 17, Android SDK Platform 36 and Build Tools 35.0.0. Gradle uses esbuild to bundle the shared TypeScript planner for the embedded QuickJS runtime. Gradle is pinned by the checked-in wrapper. Android version name/code derive from the root `package.json`; bump it once for both clients.
 
 ```sh
+npm ci --ignore-scripts
 ./android/gradlew -p android :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
 ```
 

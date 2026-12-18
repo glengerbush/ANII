@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createDatabase, database } from '../../src/lib/server/db';
 import { activeProfileId, mutationProfileId } from '../../src/lib/server/profiles';
-import { addToPlan, createAndPlan, createProfile, createProject, createTask, deleteProfile, exportData, getProfile, getNow, listProfiles, renameProfile } from '../../src/lib/server/repository';
+import { scheduleTask, addToPlan, createAndPlan, createProfile, createProject, createTask, deleteProfile, exportData, getProfile, getNow, listProfiles, renameProfile } from '../../src/lib/server/repository';
 import { actions as settingsActions } from '../../src/routes/settings/+page.server';
 import { actions as todayActions } from '../../src/routes/now/+page.server';
 import { actions as backlogActions } from '../../src/routes/backlog/+page.server';
@@ -22,6 +22,7 @@ describe('profile lifecycle',()=>{
   });
   test('delete cascades only profile plans and schedules, preserving shared data and audit history',()=>{
     const db=fresh();const id=createProfile('Work',db);const project=createProject('Shared project',db);const task=createTask({title:'Shared task',projectId:project},db);
+    scheduleTask(task,'2026-10-11',null,db);
     addToPlan(task,'2026-10-11','focus',db,id);addToPlan(task,'2026-10-11','also',db,1);
     const before=exportData(db).tables;
     expect(()=>deleteProfile(id,'Wrong',db)).toThrow(/exactly/);expect(exportData(db).tables).toEqual(before);

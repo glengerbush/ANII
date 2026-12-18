@@ -6,7 +6,7 @@ const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
   const engine=process.env.BROWSER==='webkit'?webkit:chromium;
   const browser=await engine.launch(process.env.WEBKIT_PATH&&engine===webkit?{executablePath:process.env.WEBKIT_PATH}:{});
   try{
-    const mobile={viewport:{width:375,height:812},isMobile:true,hasTouch:true};
+    const mobile={serviceWorkers:'block',viewport:{width:375,height:812},isMobile:true,hasTouch:true};
     const page=await browser.newPage(mobile);
     const prefix='Tap '+Date.now();
     const projects=async()=> (await (await page.request.get(origin+'/api/mobile/projects')).json()).data.projects;

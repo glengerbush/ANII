@@ -20,11 +20,21 @@ import androidx.compose.ui.unit.dp
         return
     }
     val settings = model.snapshot?.raw?.optJSONObject("settings")
-    var capacity by rememberSaveable { mutableStateOf(settings?.text("daily_capacity_minutes", "480") ?: "480") }
-    var timezone by rememberSaveable { mutableStateOf(settings?.text("timezone", "local") ?: "local") }
-    var priorities by rememberSaveable { mutableStateOf(settings?.text("current_priorities") ?: "") }
-    var addingProfile by remember { mutableStateOf(false) }
-    var renamingProfile by remember { mutableStateOf<Pair<Int, String>?>(null) }
+    // Keep only local edits in saved state. Refreshing or returning to Settings
+    // must show the server's latest values for fields this user did not touch.
+    val capacity = settings?.text("daily_capacity_minutes", "480") ?: "480"
+    val timezone = settings?.text("timezone", "local") ?: "local"
+    val priorities = settings?.text("current_priorities") ?: ""
+    var editedCapacity by rememberSaveable { mutableStateOf<String?>(null) }
+    var editedTimezone by rememberSaveable { mutableStateOf<String?>(null) }
+    var editedPriorities by rememberSaveable { mutableStateOf<String?>(null) }
+    val changes = buildMap {
+        editedCapacity?.let { put("dailyCapacity", it) }
+        editedTimezone?.let { put("timezone", it) }
+        editedPriorities?.let { put("currentPriorities", it) }
+    }
+    var addingProfile by rememberSaveable { mutableStateOf(false) }
+    var renamingProfile by rememberSaveable { mutableStateOf<Pair<Int, String>?>(null) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Text("Connection", style = MaterialTheme.typography.titleLarge)
         Text(model.server, style = MaterialTheme.typography.bodyLarge)
@@ -39,10 +49,19 @@ import androidx.compose.ui.unit.dp
         TextButton(onClick = { addingProfile = true }) { Text("Add profile") }
         HorizontalDivider()
         Text("Planning preferences", style = MaterialTheme.typography.titleLarge)
-        OutlinedTextField(capacity, { capacity = it }, label = { Text("Daily capacity (minutes)") }, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(timezone, { timezone = it }, label = { Text("Timezone") }, supportingText = { Text("Use local or a zone such as America/New_York") }, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(priorities, { priorities = it }, label = { Text("Current priorities") }, modifier = Modifier.fillMaxWidth(), minLines = 2)
-        Button(onClick = { model.act("save", mapOf("dailyCapacity" to capacity, "timezone" to timezone, "currentPriorities" to priorities)) }, enabled = !model.busy) { Text("Save preferences") }
+        OutlinedTextField(editedCapacity ?: capacity, { editedCapacity = it.takeUnless { value -> value == capacity } },
+            enabled = !model.busy, label = { Text("Daily capacity (minutes)") }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(editedTimezone ?: timezone, { editedTimezone = it.takeUnless { value -> value == timezone } },
+            enabled = !model.busy, label = { Text("Timezone") }, supportingText = { Text("Use local or a zone such as America/New_York") }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(editedPriorities ?: priorities, { editedPriorities = it.takeUnless { value -> value == priorities } },
+            enabled = !model.busy, label = { Text("Current priorities") }, modifier = Modifier.fillMaxWidth(), minLines = 2)
+        Button(onClick = {
+            model.act("save", changes) {
+                editedCapacity = null
+                editedTimezone = null
+                editedPriorities = null
+            }
+        }, enabled = !model.busy && changes.isNotEmpty()) { Text("Save preferences") }
         HorizontalDivider()
         Text("Android follows your device’s light or dark theme. Long-press tasks for actions; share text from other apps to capture it in ANII.", style = MaterialTheme.typography.bodyMedium)
         TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("${model.server}/settings"))) }) { Text("Server administration in browser") }

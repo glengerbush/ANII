@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { TaskAutosave, TaskSaveGroup, type SaveState, type TaskDraft } from '../../src/lib/task-autosave';
+import { TaskAutosave, TaskSaveRejected, TaskSaveGroup, draftKeys, unmatchedDraftKeys, taskDraftKey, type SaveState, type TaskDraft } from '../../src/lib/task-autosave';
 
 const initial: TaskDraft = { title:'Task', details:'', duration:'', dueAt:'', remainingHours:'', leadTimeDays:'0' };
-function setup(save: (draft:TaskDraft)=>Promise<void> = async()=>{}) {
+function setup(save: (draft:TaskDraft, original:TaskDraft)=>Promise<void> = async()=>{}) {
   let state: SaveState;
   const values = new Map<string,string>();
-  const storage = { getItem:(key:string)=>values.get(key)??null, setItem:(key:string,value:string)=>{values.set(key,value);}, removeItem:(key:string)=>{values.delete(key);} };
+  const storage = { get length(){return values.size;},key:(i:number)=>[...values.keys()][i]??null,getItem:(key:string)=>values.get(key)??null, setItem:(key:string,value:string)=>{values.set(key,value);}, removeItem:(key:string)=>{values.delete(key);} };
   const options = { initial, key:'task', storage, save:vi.fn(save), changed:(next:SaveState)=>{state=next;} };
   const editor = new TaskAutosave(options);
   return {editor,options,values,get state(){return state;}};
@@ -13,19 +13,353 @@ function setup(save: (draft:TaskDraft)=>Promise<void> = async()=>{}) {
 afterEach(()=>vi.useRealTimers());
 
 describe('task autosave',()=>{
+  test('a confirmed edit with a lost response cannot obscure a later peer edit',async()=>{
+    const h=setup(async()=>{throw Error('Lost response');});
+    const confirmed={...initial,details:'Confirmed'};
+    h.editor.update(confirmed);
+    expect(await h.editor.flush()).toBe(false);
+    h.editor.dispose();
+    new TaskAutosave({...h.options,initial:confirmed}).dispose();
+    const peer={...initial,details:'Peer edit'};
+    new TaskAutosave({...h.options,initial:peer}).dispose();
+    expect(h.state.draft).toEqual(peer);
+    expect(h.state.recovered).toBe(false);
+    expect(h.values.size).toBe(0);
+    expect(h.options.save).toHaveBeenCalledTimes(1);
+  });
+  test('confirmation checks normalized edited fields and tolerates unrelated peer updates',()=>{
+    const h=setup();
+    h.editor.update({...initial,title:' Title ',remainingHours:'0.26',details:'First\nSecond'});
+    h.editor.dispose();
+    const observed={...initial,title:'Title',remainingHours:'0.26666666666666666',details:'First\r\nSecond',duration:'15m'};
+    new TaskAutosave({...h.options,initial:observed}).dispose();
+    expect(h.state.recovered).toBe(false);
+    expect(h.values.size).toBe(0);
+  });
+  test('matching an observed revision does not retire another tab’s dirty work',()=>{
+    const h=setup();
+    const other=new TaskAutosave(h.options);
+    const confirmed={...initial,title:'Confirmed'};
+    h.editor.update(confirmed);
+    h.editor.dispose();
+    other.update({...initial,details:'Other tab'});
+    other.dispose();
+    new TaskAutosave({...h.options,initial:confirmed}).dispose();
+    expect(h.state.draft.details).toBe('Other tab');
+    expect(h.state.pending).toBe(true);
+    expect(h.values.size).toBe(1);
+  });
+  test.each([
+    {before:initial,after:initial},
+    {before:{...initial,details:'One\r\nTwo',remainingHours:'1'},after:{...initial,details:'One\nTwo',remainingHours:'1.001'}},
+  ])('reverting after a lost reply still undoes a write that landed',async({before,after})=>{
+    const h=setup();
+    const editor=new TaskAutosave({...h.options,initial:before});
+    const sent={...initial,title:'Sent',details:'New',remainingHours:'2'};
+    h.options.save.mockRejectedValueOnce(Error('Lost response'));
+    editor.update(sent);
+    expect(await editor.flush()).toBe(false);
+    editor.update(after);
+    expect(h.state.pending).toBe(true);
+    expect(await editor.flush()).toBe(true);
+    expect(h.options.save).toHaveBeenLastCalledWith(after,sent);
+    expect(h.values.size).toBe(0);
+    editor.dispose();
+  });
+  test.each([true,false])('an edit after a lost receipt keeps the observed submission as its baseline (undo %s)',async(undo)=>{
+    const h=setup();
+    const sent={...initial,details:'Sent'};
+    const edited={...initial,details:'More'};
+    h.options.save.mockRejectedValueOnce(Error('Lost reply'));
+    h.editor.update(sent);
+    expect(await h.editor.flush()).toBe(false);
+    h.editor.update(edited);
+    h.editor.dispose();
+    const recovered=new TaskAutosave({...h.options,initial:sent});
+    expect(h.state.draft).toEqual(edited);
+    if(undo) recovered.update(initial);
+    expect(await recovered.flush()).toBe(true);
+    expect(h.options.save).toHaveBeenLastCalledWith(undo?initial:edited,sent);
+    expect(h.values.size).toBe(0);
+    recovered.dispose();
+  });
+  test.each([true,false])('a never-received submission does not become the baseline of another recovered edit (typed in flight %s)',async(inFlight)=>{
+    const h=setup();
+    const sent={...initial,details:'Sent'};
+    const edited={...initial,title:'Update'};
+    h.options.save.mockRejectedValueOnce(Error('Offline'));
+    h.editor.update(sent);
+    const flight=h.editor.flush();
+    await Promise.resolve();
+    if(inFlight) h.editor.update(edited);
+    expect(await flight).toBe(false);
+    if(!inFlight) h.editor.update(edited);
+    h.editor.dispose();
+    const recovered=new TaskAutosave(h.options);
+    expect(h.state.draft).toEqual(edited);
+    const latest={...edited,details:sent.details};
+    recovered.update(latest);
+    expect(await recovered.flush()).toBe(true);
+    expect(h.options.save).toHaveBeenLastCalledWith(latest,initial);
+    recovered.dispose();
+  });
+  test.each([true,false])('a rejected or unconfirmed submission cannot authorize overriding a peer after reload (rejected %s)',async(rejected)=>{
+    const h=setup();
+    const sent={...initial,details:'Sent'};
+    const edited={...initial,details:'More'};
+    h.options.save.mockRejectedValueOnce(rejected?new TaskSaveRejected('Conflict'):Error('Lost reply'));
+    h.editor.update(sent);
+    const flight=h.editor.flush();
+    await Promise.resolve();
+    h.editor.update(edited);
+    expect(await flight).toBe(false);
+    h.editor.dispose();
+    const peer=rejected?sent:{...initial,details:'Peer'};
+    const recovered=new TaskAutosave({...h.options,initial:peer});
+    h.options.save.mockRejectedValueOnce(new TaskSaveRejected('Conflict'));
+    expect(await recovered.flush()).toBe(false);
+    expect(h.options.save).toHaveBeenLastCalledWith(edited,initial);
+    expect(h.state.pending).toBe(true);
+    recovered.dispose();
+  });
+  test('an uncertain revert after recovery cannot silently skip a new peer value',async()=>{
+    const h=setup();
+    const sent={...initial,details:'Sent'};
+    h.options.save.mockRejectedValueOnce(Error('Offline'));
+    h.editor.update(sent);
+    await h.editor.flush();
+    h.editor.update({...initial,details:'New'});
+    h.editor.dispose();
+    const recovered=new TaskAutosave({...h.options,initial:{...initial,details:'Peer'}});
+    recovered.update(initial);
+    h.options.save.mockRejectedValueOnce(new TaskSaveRejected('Conflict'));
+    expect(await recovered.flush()).toBe(false);
+    expect(h.options.save).toHaveBeenLastCalledWith(initial,sent);
+    expect(h.state.pending).toBe(true);
+    recovered.dispose();
+  });
+  test('a later confirmed edit after an earlier failed write retires on observation',async()=>{
+    const h=setup();
+    const latest={...initial,details:'New'};
+    h.options.save.mockRejectedValueOnce(Error('Offline'));
+    h.editor.update({...initial,details:'Sent'});
+    await h.editor.flush();
+    h.editor.update(latest);
+    h.editor.dispose();
+    new TaskAutosave({...h.options,initial:latest}).dispose();
+    expect(h.values.size).toBe(0);
+  });
+  test.each([true,false])('a later rejection cannot erase an earlier lost acknowledgment (reload %s)',async(reload)=>{
+    const h=setup();
+    const sent={...initial,details:'Sent'};
+    h.options.save.mockRejectedValueOnce(Error('Lost')).mockRejectedValueOnce(new TaskSaveRejected('Conflict'));
+    h.editor.update(sent);
+    await h.editor.flush();
+    h.editor.update({...initial,details:'Next'});
+    await h.editor.flush();
+    if(reload) h.editor.dispose();
+    const editor=reload?new TaskAutosave({...h.options,initial:sent}):h.editor;
+    editor.update(initial);
+    expect(await editor.flush()).toBe(true);
+    expect(h.options.save).toHaveBeenLastCalledWith(initial,sent);
+    editor.dispose();
+  });
+  test('repeated lost replies keep guards on every previously edited field',async()=>{
+    const h=setup();
+    h.options.save.mockRejectedValueOnce(Error('Lost')).mockRejectedValueOnce(Error('Offline'));
+    h.editor.update({...initial,details:'First'});
+    await h.editor.flush();
+    h.editor.update({...initial,title:'Second'});
+    await h.editor.flush();
+    h.editor.update(initial);
+    expect(await h.editor.flush()).toBe(true);
+    expect(h.options.save).toHaveBeenLastCalledWith(initial,{...initial,title:'Second',details:'First'});
+    h.editor.dispose();
+  });
+  test('a known rejection never uses the rejected value to authorize a later undo',async()=>{
+    const h=setup(async()=>{throw new TaskSaveRejected('Conflict');});
+    h.editor.update({...initial,title:'Rejected'});
+    expect(await h.editor.flush()).toBe(false);
+    h.editor.update(initial);
+    expect(await h.editor.flush()).toBe(true);
+    expect(h.options.save).toHaveBeenCalledTimes(1);
+    expect(h.values.size).toBe(0);
+    h.editor.dispose();
+  });
+  test('retry a live revert against the value sent before its receipt was lost',async()=>{
+    let finish!:()=>void;
+    let lost=true;
+    const h=setup(async()=>{
+      if(!lost) return;
+      await new Promise<void>(resolve=>{finish=resolve;});
+      lost=false;
+      throw Error('Lost reply');
+    });
+    const sent={...initial,title:'In flight'};
+    h.editor.update(sent);
+    const flight=h.editor.flush();
+    await Promise.resolve();
+    h.editor.update(initial);
+    finish();
+    expect(await flight).toBe(false);
+    expect(h.state.pending).toBe(true);
+    expect(await h.editor.flush()).toBe(true);
+    expect(h.options.save).toHaveBeenLastCalledWith(initial,sent);
+    expect(h.state.error).toBe('');
+    expect(h.values.size).toBe(0);
+    h.editor.dispose();
+  });
+  test('a revert matching the old baseline is still needed if the earlier write lands',async()=>{
+    let finish!:()=>void;
+    const h=setup(async()=>{await new Promise<void>(resolve=>{finish=resolve;});throw Error('Lost reply');});
+    const sent={...initial,title:'In flight'};
+    h.editor.update(sent);
+    const flight=h.editor.flush();
+    await Promise.resolve();
+    h.editor.update(initial);
+    new TaskAutosave(h.options).dispose();
+    expect(h.values.size).toBe(1);
+    finish();
+    expect(await flight).toBe(false);
+    h.editor.dispose();
+    new TaskAutosave({...h.options,initial:sent}).dispose();
+    expect(h.state.draft).toEqual(initial);
+    expect(h.state.pending).toBe(true);
+  });
+  test.each([false,true])('confirmed edits do not reopen after failed cleanup (writes blocked %s)',async(blockWrites)=>{
+    const h=setup();
+    const stored=h.options.storage;
+    const submitted={...initial,title:'Saved'};
+    h.editor.update(submitted);
+    const unavailable=()=>{throw Error('Storage unavailable');};
+    const remove=vi.spyOn(stored,'removeItem').mockImplementation(unavailable);
+    const set=vi.spyOn(stored,'setItem');
+    if(blockWrites)set.mockImplementation(unavailable);
+    expect(await h.editor.flush()).toBe(true);
+    h.editor.dispose();
+    expect(draftKeys(stored,h.options.key)).toEqual([]);
+    remove.mockRestore();set.mockRestore();
+    new TaskAutosave({...h.options,initial:submitted}).dispose();
+    expect(h.values.size).toBe(0);
+    const latest={...initial,title:'Peer'};
+    new TaskAutosave({...h.options,initial:latest}).dispose();
+    expect(h.state.draft).toEqual(latest);
+    expect(h.state.recovered).toBe(false);
+    expect(h.options.save).toHaveBeenCalledTimes(1);
+  });
+  test('retrying cleanup of a superseded revision preserves a different editor’s draft',async()=>{
+    const h=setup();
+    const other=new TaskAutosave(h.options);
+    h.editor.update({...initial,title:'Superseded'});
+    vi.spyOn(h.options.storage,'removeItem').mockImplementationOnce(()=>{throw Error('Unavailable');});
+    h.editor.update({...initial,title:'Latest'});
+    other.update({...initial,title:'Other editor'});
+    other.dispose();
+    expect(await h.editor.flush()).toBe(true);
+    h.editor.dispose();
+    expect(draftKeys(h.options.storage,h.options.key)).toHaveLength(1);
+    new TaskAutosave(h.options).dispose();
+    expect(h.state.draft.title).toBe('Other editor');
+    expect(h.values.size).toBe(1);
+  });
+  test('a clean Profile handoff refreshes the displayed draft and its save baseline together',async()=>{
+    const h=setup();
+    const latest={...initial,details:'Notes from another tab'};
+    const next=h.editor.handoff({...h.options,key:'next',initial:latest});
+    expect(h.state.draft).toEqual(latest);
+    next.update({...h.state.draft,title:'New title'});
+    expect(await next.flush()).toBe(true);
+    expect(h.options.save).toHaveBeenCalledExactlyOnceWith({...latest,title:'New title'},latest);
+    next.dispose();
+  });
+  test('handoff waits for pending work and recovers the incoming Profile’s own draft',async()=>{
+    const h=setup();
+    const incoming={...h.options,key:'incoming'};
+    const other=new TaskAutosave(incoming);
+    other.update({...initial,title:'Other Profile'});
+    other.dispose();
+    h.editor.update({...initial,title:'First Profile'});
+    const active=h.editor.handoff(incoming);
+    expect(h.state.key).toBe('task');
+    expect(h.state.draft.title).toBe('First Profile');
+    expect(await active.flush()).toBe(true);
+    const next=active.handoff(incoming);
+    expect(h.state.key).toBe('incoming');
+    expect(h.state.recovered).toBe(true);
+    expect(h.state.draft.title).toBe('Other Profile');
+    next.dispose();
+  });
+  test('export offers unmatched drafts without including current tasks or unrelated storage',()=>{
+    const old=['anii:task-draft:v1:7',taskDraftKey('server/old','task')];
+    const keys=[...old,'anii:quick-add',taskDraftKey('server/current','task')];
+    expect(unmatchedDraftKeys({length:keys.length,key:i=>keys[i]},'server/current')).toEqual(old);
+  });
+  test('a remounted draft follows the public Task key only within the original plan',()=>{
+    const h=setup();
+    const open=(plan:string,key:string)=>new TaskAutosave({...h.options,key:taskDraftKey(plan,key)});
+    const draft=open('server/first','task');
+    draft.update({...initial,details:'Unsent notes'});
+    draft.dispose();
+    open('server/next','task').dispose();
+    expect(h.state.recovered).toBe(false);
+    open('server/first','other').dispose();
+    expect(h.state.recovered).toBe(false);
+    open('server/first','task').dispose();
+    expect(h.state.recovered).toBe(true);
+    expect(h.state.draft.details).toBe('Unsent notes');
+  });
+  test.each([true,false])('a late save (success %s) leaves the other editor recoverable',async(success)=>{
+    let finish!:()=>void;
+    const h=setup(async()=>{await new Promise<void>(resolve=>{finish=resolve;});if(!success)throw Error('Offline');});
+    const other=new TaskAutosave(h.options);
+    h.editor.update({...initial,title:'Picnic'});
+    const flight=h.editor.flush();
+    await Promise.resolve();
+    other.update({...initial,details:'Bring tea'});
+    other.dispose();
+    finish();
+    expect(await flight).toBe(success);
+    h.editor.dispose();
+    const drafts=[];
+    for(let i=0;i<(success?1:2);i++){
+      const restored=new TaskAutosave({...h.options,save:async()=>{}});
+      expect(h.state.recovered).toBe(true);
+      drafts.push(h.state.draft);
+      await restored.flush();
+      restored.dispose();
+    }
+    expect(drafts.some(d=>d.details==='Bring tea')).toBe(true);
+    if(!success)expect(drafts.some(d=>d.title==='Picnic')).toBe(true);
+    expect(h.values.size).toBe(0);
+  });
+  test('a remount which edits an in-flight draft owns a separate revision',async()=>{
+    let finish!:()=>void;
+    const h=setup(async()=>{await new Promise<void>(resolve=>{finish=resolve;});});
+    h.editor.update({...initial,title:'Picnic'});
+    const flight=h.editor.flush();
+    await Promise.resolve();
+    h.editor.dispose();
+    const next=new TaskAutosave(h.options);
+    next.update({...h.state.draft,details:'Bring tea'});
+    next.dispose();
+    finish();await flight;
+    const reopened=new TaskAutosave(h.options);
+    expect(h.state.draft.details).toBe('Bring tea');
+    reopened.dispose();
+  });
   test('waits three seconds after the last edit and stores recovery immediately',async()=>{
     vi.useFakeTimers();
     const h=setup();
     h.editor.update({...initial,title:'First'});
-    expect(JSON.parse(h.values.get('task')!).title).toBe('First');
+    expect(JSON.parse([...h.values.values()][0]).title).toBe('First');
     await vi.advanceTimersByTimeAsync(2000);
     h.editor.update({...initial,title:'Latest'});
     await vi.advanceTimersByTimeAsync(2999);
     expect(h.options.save).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
-    expect(h.options.save).toHaveBeenCalledExactlyOnceWith({...initial,title:'Latest'});
+    expect(h.options.save).toHaveBeenCalledExactlyOnceWith({...initial,title:'Latest'},initial);
     expect(h.state.dirty).toBe(false);
-    expect(h.values.has('task')).toBe(false);
+    expect(!!h.values.size).toBe(false);
   });
   test('flush saves immediately and prevents duplicate blur/close requests',async()=>{
     const h=setup();
@@ -45,11 +379,11 @@ describe('task autosave',()=>{
     finish();
     await vi.waitFor(()=>expect(h.options.save).toHaveBeenCalledTimes(2));
     expect(h.state.draft.title).toBe('Latest');
-    expect(JSON.parse(h.values.get('task')!).title).toBe('Latest');
+    expect(JSON.parse([...h.values.values()][0]).title).toBe('Latest');
     finish();
     expect(await flushed).toBe(true);
     expect(h.options.save.mock.calls.map(([draft])=>draft.title)).toEqual(['First','Latest']);
-    expect(h.values.has('task')).toBe(false);
+    expect(!!h.values.size).toBe(false);
     h.editor.dispose();
   });
   test('reverting during a request still saves the original value afterward',async()=>{
@@ -58,7 +392,7 @@ describe('task autosave',()=>{
     h.editor.update({...initial,title:'Temporary'});
     const flushed=h.editor.flush();await Promise.resolve();
     h.editor.update(initial);
-    expect(h.values.has('task')).toBe(true);
+    expect(!!h.values.size).toBe(true);
     finish();await vi.waitFor(()=>expect(h.options.save).toHaveBeenCalledTimes(2));
     finish();await flushed;
     expect(h.options.save.mock.calls[1][0]).toEqual(initial);
@@ -73,7 +407,7 @@ describe('task autosave',()=>{
     expect(h.state.recovered).toBe(true);
     expect(h.state.draft.details).toBe('Keep this');
     expect(await restored.flush()).toBe(true);
-    expect(h.values.has('task')).toBe(false);
+    expect(!!h.values.size).toBe(false);
     h.editor.dispose();restored.dispose();
   });
   test('invalid edits remain local and do not report success',async()=>{
@@ -82,7 +416,7 @@ describe('task autosave',()=>{
     expect(await h.editor.flush()).toBe(false);
     expect(h.state.error).toBe('Title is required.');
     expect(h.options.save).not.toHaveBeenCalled();
-    expect(h.values.has('task')).toBe(true);
+    expect(!!h.values.size).toBe(true);
     h.editor.update({...initial,title:'Fixed'});
     expect(await h.editor.flush()).toBe(true);
     h.editor.dispose();
@@ -91,7 +425,7 @@ describe('task autosave',()=>{
     const h=setup();
     h.editor.update({...initial,duration:'30m'},true);
     await h.editor.flush();
-    expect(h.options.save).toHaveBeenCalledExactlyOnceWith({...initial,duration:'30m'});
+    expect(h.options.save).toHaveBeenCalledExactlyOnceWith({...initial,duration:'30m'},initial);
   });
   test('storage failure does not prevent saving',async()=>{
     const h=setup();
@@ -117,14 +451,14 @@ describe('task autosave',()=>{
     expect(h.options.save).not.toHaveBeenCalled();
     h.editor.update({...initial,title:'Finished'});
     await vi.advanceTimersByTimeAsync(3000);
-    expect(h.options.save).toHaveBeenCalledExactlyOnceWith({...initial,title:'Finished'});
+    expect(h.options.save).toHaveBeenCalledExactlyOnceWith({...initial,title:'Finished'},initial);
   });
   test('unmount cancels the timer without discarding recovery',async()=>{
     vi.useFakeTimers();const h=setup();
     h.editor.update({...initial,details:'Recover on return'});h.editor.dispose();
     await vi.advanceTimersByTimeAsync(4000);
     expect(h.options.save).not.toHaveBeenCalled();
-    expect(JSON.parse(h.values.get('task')!).details).toBe('Recover on return');
+    expect(JSON.parse([...h.values.values()][0]).details).toBe('Recover on return');
   });
   test('navigation waits for all editors and refuses invalid drafts',async()=>{
     const group=new TaskSaveGroup();const a=setup();const b=setup();
@@ -137,4 +471,49 @@ describe('task autosave',()=>{
     expect(group.pending).toBe(false);
     unregister();a.editor.dispose();b.editor.dispose();
   });
+  test('a Schedule save can skip its own guard while concurrent navigation still checks it',async()=>{
+    const group = new TaskSaveGroup();
+    const schedule = {pending:true, flush:vi.fn(async()=>false)};
+    const content = {pending:false, flush:vi.fn(async()=>true)};
+    const unregister = group.register(schedule,content);
+    const [save, navigate] = await Promise.all([group.flush(schedule),group.flush()]);
+    expect(save).toBe(true);
+    expect(navigate).toBe(false);
+    expect(schedule.flush).toHaveBeenCalledTimes(1);
+    expect(content.flush).toHaveBeenCalledTimes(2);
+    expect(group.pending).toBe(true);
+    unregister();
+    expect(group.pending).toBe(false);
+  });
+});
+
+test('a list mount scans storage once and a later mount discovers another tab’s new draft',async()=>{
+  const h=setup();
+  const storage=h.options.storage;
+  for(let i=0;i<100;i++) h.values.set('unrelated:'+i,'item');
+  const read=vi.spyOn(storage,'key');
+  const key=(id:number)=>taskDraftKey('server/plan',String(id),'person');
+  for(let i=0;i<200;i++) expect(draftKeys(storage,key(i),initial)).toEqual([]);
+  expect(read).toHaveBeenCalledTimes(100);
+  const editor=new TaskAutosave({...h.options,key:key(1)});
+  editor.update({...initial,details:'In this tab'});
+  expect(draftKeys(storage,key(1),initial)).toHaveLength(1);
+  editor.dispose();
+  await Promise.resolve();
+  h.values.set(key(2)+':peer',JSON.stringify({...initial,details:'Other tab'}));
+  expect(draftKeys(storage,key(2),initial)).toEqual([key(2)+':peer']);
+});
+
+test('a row rejected during an earlier save keeps the editor open for this close attempt', async () => {
+  const edits = new TaskSaveGroup();
+  let finish!: (ok: boolean) => void;
+  const first = edits.track(new Promise<boolean>(resolve => { finish = resolve; }));
+  const close = edits.flush();
+  await edits.track(Promise.resolve(false));
+  expect(edits.pending).toBe(true);
+  finish(true);
+  await first;
+  expect(await close).toBe(false);
+  expect(edits.pending).toBe(false);
+  expect(await edits.flush()).toBe(true);
 });

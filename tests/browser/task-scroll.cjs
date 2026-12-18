@@ -5,7 +5,7 @@ const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
 (async()=>{
  const browser=await chromium.launch();
  try{
-  const page=await browser.newPage({viewport:{width:1440,height:900}});
+  const page=await browser.newPage({serviceWorkers:'block',extraHTTPHeaders:{origin},viewport:{width:1440,height:900}});
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
   const prefix=`Scroll ${Date.now()}`;
   for(let i=0;i<40;i++)assert((await page.request.post(origin+'/backlog?/create',{form:{title:`${prefix} ${i}`}})).ok());
@@ -42,7 +42,12 @@ const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
   await editing.getByRole('checkbox').click();await editing.waitFor({state:'hidden'});await page.waitForLoadState('networkidle');assert(await page.evaluate(()=>scrollY)>500);
   await page.locator('.completed-tasks > summary').click();
   await page.getByRole('checkbox',{name:`Mark ${editTitle} saved incomplete`,exact:true}).click();await page.waitForLoadState('networkidle');
-  const reopened=page.getByRole('button',{name:`Edit ${editTitle} saved`,exact:true});await reopened.waitFor();const reopenedBox=await reopened.boundingBox();assert(reopenedBox.y>=0&&reopenedBox.y<850);
+  const reopened=page.getByRole('button',{name:`Edit ${editTitle} saved`,exact:true});
+  await reopened.waitFor();
+  await page.waitForFunction(title=>Array.from(document.querySelectorAll("button.task-title")).some(el=>{
+    const box=el.getBoundingClientRect();
+    return el.textContent===title && box.height>0 && box.y>=0 && box.y<850;
+  }),editTitle+" saved",{timeout:5000});
   // Queue enough tasks to exercise Focus and removal far down Now.
   const profileId=await page.getByRole('combobox',{name:'Active profile'}).first().inputValue();
   const ids=await cards().evaluateAll(els=>els.slice(0,25).map(el=>el.dataset.taskId));

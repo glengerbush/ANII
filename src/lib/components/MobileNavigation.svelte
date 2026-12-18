@@ -13,6 +13,8 @@
   } = $props();
   const tabs = ['/now', '/backlog', '/chores', '/projects', '/calendar'] as const;
   let menuOpen = $state(false);
+  let menu: HTMLDetailsElement;
+  function closeMenu() { if (menu?.open) menu.open = false; }
   let header: HTMLElement;
   let trigger: HTMLElement;
   function active(path: NavPath) {
@@ -21,23 +23,23 @@
   }
   let title = $derived(links.find(([path]) => active(path))?.[1] ?? (active('/settings') ? 'Settings' : 'ANII'));
   let bottomLinks = $derived(tabs.map(path => links.find(([href]) => href === path)!).filter(Boolean));
-  afterNavigate(() => { menuOpen = false; });
+  afterNavigate(() => { closeMenu(); });
   function dismiss(event: KeyboardEvent) {
-    if (menuOpen && event.key === 'Escape') {
+    if (menu?.open && event.key === 'Escape') {
       event.preventDefault();
-      menuOpen = false;
+      closeMenu();
       trigger?.focus();
     }
   }
 </script>
 
 <svelte:window onkeydown={dismiss}
-  onpointerdown={event => { if (menuOpen && !header?.contains(event.target as Node)) menuOpen = false; }}
-  onfocusin={event => { if (menuOpen && !header?.contains(event.target as Node)) menuOpen = false; }}
-  onresize={() => { if (!window.matchMedia('(max-width: 48rem), (max-height: 30rem) and (pointer: coarse)').matches) menuOpen = false; }} />
+  onpointerdown={event => { if (menu?.open && !header?.contains(event.target as Node)) closeMenu(); }}
+  onfocusin={event => { if (menu?.open && !header?.contains(event.target as Node)) closeMenu(); }}
+  onresize={() => { if (!window.matchMedia('(max-width: 48rem), (max-height: 30rem) and (pointer: coarse)').matches) closeMenu(); }} />
 
 <header bind:this={header} class="mobile-topbar" {inert}>
-  <details bind:open={menuOpen}>
+  <details bind:this={menu} ontoggle={() => menuOpen = menu.open}>
     <summary bind:this={trigger} aria-label="Navigation" aria-expanded={menuOpen} aria-controls="mobile-navigation">
       <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
     </summary>
@@ -49,7 +51,7 @@
     </nav>
   </details>
   <strong>{title}</strong>
-  <button class="capture-toggle" aria-label="Open capture chat" title="Open capture chat" aria-controls="capture-chat" onclick={event => { menuOpen = false; openCapture(event); }}>{@render captureIcon()}</button>
+  <button class="capture-toggle" aria-label="Open capture chat" title="Open capture chat" aria-controls="capture-chat" onclick={event => { closeMenu(); openCapture(event); }}>{@render captureIcon()}</button>
 </header>
 <nav class="bottom-nav" aria-label="Primary navigation" {inert}>
   {#each bottomLinks as [path, label] (path)}
@@ -64,7 +66,7 @@
     .mobile-topbar strong { flex: 1; min-width: 0; font-size: 1.1rem; }
     summary { display: grid; place-items: center; width: 2.75rem; height: 2.75rem; list-style: none; cursor: pointer; border-radius: 4px; }
     summary::-webkit-details-marker { display: none; }
-    summary:hover, summary[aria-expanded="true"] { background: var(--hover); }
+    summary:hover, details[open] summary { background: var(--hover); }
     .navigation-menu { position: absolute; top: 100%; left: 0; right: 0; display: grid; gap: .25rem; padding: .5rem max(.75rem, env(safe-area-inset-right)) max(.75rem, env(safe-area-inset-bottom)) max(.75rem, env(safe-area-inset-left)); max-height: calc(100dvh - 3.5rem - env(safe-area-inset-top)); overflow-y: auto; overscroll-behavior: contain; background: var(--surface); border-bottom: 1px solid var(--border); }
     .navigation-menu a { display: flex; align-items: center; min-height: 2.75rem; padding: .65rem .75rem; border-radius: 4px; color: var(--text); text-decoration: none; }
     .navigation-menu a:hover { background: var(--hover); }

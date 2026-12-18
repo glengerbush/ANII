@@ -5,7 +5,7 @@ const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
 (async()=>{
  const browser=await chromium.launch({headless:true});
  try{
-  const page=await browser.newPage({viewport:{width:1440,height:1000}});page.setDefaultTimeout(15000);
+  const page=await browser.newPage({serviceWorkers:'block',extraHTTPHeaders:{origin},viewport:{width:1440,height:1000}});page.setDefaultTimeout(15000);
   const errors=[];page.on('pageerror',error=>errors.push(error.message));
   const prefix=`Filters ${Date.now()}`,alpha=prefix+' Alpha',beta=prefix+' Beta';
   const navigate=async path=>{await page.goto(origin+path);await page.waitForLoadState('networkidle');};

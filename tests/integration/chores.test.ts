@@ -108,3 +108,14 @@ test('SQLite backups made before chores still restore safely',async()=>{
     expect(new Chores(live.sqlite).view('2026-10-03').chores).toEqual([]);
   }finally{live.sqlite.close();source.sqlite.close();rmSync(dir,{recursive:true,force:true});}
 });
+
+test('a Chore public key identifies the original definition and retains its revision check',()=>{
+  const db=fresh(),chores=new Chores(db),day='2026-10-01';
+  const id=chores.create(input(),day);
+  const opened=chores.view(day).chores[0];
+  expect(opened.key).toBeTruthy();
+  chores.edit(opened.key!,opened.revision,{...input(),title:'Clean mugs'},day);
+  expect(()=>chores.edit(opened.key!,opened.revision,input(),day)).toThrow(/changed/);
+  expect(()=>chores.edit('missing',1,input(),day)).toThrow(/available/);
+  expect(chores.view(day).chores).toMatchObject([{id,title:'Clean mugs'}]);
+});

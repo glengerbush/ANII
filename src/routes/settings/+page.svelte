@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { RESTORE_LIMIT_MB } from '$lib/restore-limits';
   import {onMount, tick} from 'svelte';
   import {MIN_AI_TIMEOUT_SECONDS, MAX_AI_TIMEOUT_SECONDS, comparableAiUrl, type AiConnection} from '$lib/ai';
   import {resolve} from '$app/paths';
@@ -20,7 +21,11 @@
   let keyboardInset=$state(0);
   let saveError=$state('');
   function preferenceSnapshot(values:FormData){
-    return JSON.stringify([...values.entries()].sort(([a],[b])=>a.localeCompare(b)));
+    // The layout stamps submission context on FormData after hydration.
+    // It is not an editable preference and must always travel with the save.
+    return JSON.stringify([...values.entries()]
+      .filter(([key])=>key!=='planId' && key!=='profileId')
+      .sort(([a],[b])=>a.localeCompare(b)));
   }
   onMount(()=>{
     savedPreferences=preferenceSnapshot(new FormData(preferencesForm));
@@ -62,8 +67,17 @@
   let saving=$state(false);
   let saveHandled=$state(false);
   let toast=$state<{kind:'success'|'error';message:string}|null>(null);
-  const savePreferences:SubmitFunction=({cancel})=>{
+  const savePreferences:SubmitFunction=({cancel,formData})=>{
     if(saving || !changed){cancel();return;}
+    // Preserve settings a different client changed while this form was open.
+    const original=new Map<string,string>(JSON.parse(savedPreferences));
+    for(const [key,value] of original){
+      if(formData.get(key)===value)formData.delete(key);
+    }
+    if(formData.has('aiUrl') || formData.has('model')){
+      if(original.has('aiUrl'))formData.set('originalAiUrl',original.get('aiUrl')!);
+      if(original.has('model'))formData.set('originalModel',original.get('model')!);
+    }
     saving=true;saveHandled=true;toast=null;saveError='';
     return async({result,update})=>{
       try{
@@ -188,8 +202,19 @@
 
   <section class="settings-group" aria-labelledby="backup-title">
     <div class="settings-group-header"><div><h2 id="backup-title">Backup &amp; restore</h2><p>Keep local recovery copies or move data between installations.</p></div></div>
+    {#if data.backupHealth}
+      {@const health=data.backupHealth}
+      {#if health.failed||health.stale}
+        <p class="notice error" role="alert">
+          {health.failed?'Automatic backup failed. Check disk space and backup folder permissions.':'Waiting for a verified automatic backup.'}
+          {health.stale?'No recent verified recovery point.':''}
+          {#if health.nextAttempt}Next attempt {new Date(health.nextAttempt).toLocaleString()}.{/if}
+        </p>
+      {/if}
+      {#if health.lastSuccess}<p class="muted">Last verified automatic backup {new Date(health.lastSuccess).toLocaleString()}.</p>{/if}
+    {/if}
     <div class="settings-card backup-card">
-      <div><h3>SQLite backup</h3><p class="muted">Automatic backups are complete local-database <code>.db</code> snapshots. Restore accepts supported ANII backups up to 10 MB and first preserves current data.</p><div class="actions"><form method="POST" action="?/backup" use:enhance><button>Create backup now</button></form><DatabaseRestoreDialog /></div></div>
+      <div><h3>SQLite backup</h3><p class="muted">Automatic backups are complete local-database <code>.db</code> snapshots. Restore accepts supported ANII backups up to {RESTORE_LIMIT_MB} MB and first preserves current data.</p><div class="actions"><form method="POST" action="?/backup" use:enhance><button>Create backup now</button></form><DatabaseRestoreDialog /></div></div>
       <div><h3>Portable JSON</h3><p class="muted"><code>.json</code> exports include profiles, tasks, projects, plans, settings, chat, and history.</p><div class="actions"><a class="button secondary" href={resolve('/settings/export')}>Download JSON export</a></div><DatabaseRestoreDialog format="json" /><p class="muted">Restore checks the file and saves a recovery backup before replacing all app data.</p></div>
     </div>
   </section>

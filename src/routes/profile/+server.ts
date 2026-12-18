@@ -1,3 +1,4 @@
+import { checkFormPlan } from '$lib/server/form-actions';
 import { error, redirect } from '@sveltejs/kit';
 import { createProfile, getProfile } from '$lib/server/repository';
 import { PROFILE_COOKIE } from '$lib/server/profiles';
@@ -10,6 +11,7 @@ function safeReturnTo(raw:string,requestUrl:string){
 
 export async function POST({request,cookies}){
   const data=await request.formData();
+  try{checkFormPlan(data);}catch{error(409,'The plan changed. Refresh before switching.');}
   const intent=String(data.get('intent')??'switch');
   if(intent==='create'){
     try{createProfile(String(data.get('name')??''));}

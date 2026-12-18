@@ -35,8 +35,12 @@
   </header>
   <div class="calendar-toolbar">
     <div class="date-navigation">
-      <a class="button secondary arrow" href={`${resolve('/calendar')}${calendarQuery(data.previous)}`} aria-label={`Previous ${data.view}`}>‹</a>
-      <a class="button secondary arrow" href={`${resolve('/calendar')}${calendarQuery(data.next)}`} aria-label={`Next ${data.view}`}>›</a>
+      {#if data.previous}
+        <a class="button secondary arrow" href={`${resolve('/calendar')}${calendarQuery(data.previous)}`} aria-label={`Previous ${data.view}`}>‹</a>
+      {/if}
+      {#if data.next}
+        <a class="button secondary arrow" href={`${resolve('/calendar')}${calendarQuery(data.next)}`} aria-label={`Next ${data.view}`}>›</a>
+      {/if}
       <a class="button secondary" href={`${resolve('/calendar')}${calendarQuery(data.date)}`}>Today</a>
     </div>
     <h2 aria-live="polite">{heading}</h2>
@@ -54,11 +58,11 @@
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div class="calendar-scroll" role="region" aria-label={`${data.view === 'week' ? 'Week' : 'Month'} calendar`} tabindex="0">
     <div class={`calendar-grid ${data.view}`}>
-      {#each data.days.slice(0, 7) as day (day)}
-        <div class="weekday" class:weekend={isWeekend(day)}>{formatDate(day, { weekday: 'short' })}</div>
+      {#each ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] as label, i (label)}
+        <div class="weekday" class:weekend={i >= 5}>{label}</div>
       {/each}
-      {#each data.days as day (day)}
-        <section class:weekend={isWeekend(day)} class:outside={data.view === 'month' && day.slice(0, 7) !== data.anchor.slice(0, 7)} class:current-day={day === data.date} class="calendar-day" aria-label={formatDate(day, { dateStyle: 'full' })}>
+      {#each data.days as day, i (day)}
+        <section style:grid-column-start={i === 0 ? data.leadingDays + 1 : undefined} class:weekend={isWeekend(day)} class:outside={data.view === 'month' && day.slice(0, 7) !== data.anchor.slice(0, 7)} class:current-day={day === data.date} class="calendar-day" aria-label={formatDate(day, { dateStyle: 'full' })}>
           <button class="day-space" type="button" aria-label={`Schedule task on ${formatDate(day, { dateStyle: 'full' })}`} onclick={event => picker.open(day, null, event.currentTarget)}></button>
           <div class="day-heading" aria-hidden="true"><span class="day-number">{Number(day.slice(-2))}</span>{#if day === data.date}<span class="today-label">Today</span>{/if}</div>
           <div class="day-tasks">

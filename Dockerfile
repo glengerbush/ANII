@@ -26,7 +26,7 @@ COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/build ./build
 COPY --from=build /app/drizzle ./drizzle
 COPY deploy/container-entrypoint.sh deploy/container-start.mjs deploy/container-backup.mjs deploy/container-healthcheck.mjs ./deploy/
-ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000 BODY_SIZE_LIMIT=12M \
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000 BODY_SIZE_LIMIT=66M \
     DATABASE_PATH=/data/life.db APP_VERSION=$APP_VERSION
 USER node
 EXPOSE 3000

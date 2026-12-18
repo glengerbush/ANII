@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { MAX_DATABASE_UPLOAD_BYTES, RESTORE_LIMIT_MB } from '$lib/restore-limits';
   import { enhance } from '$app/forms';
   import type { SubmitFunction } from '@sveltejs/kit';
   import {tick} from 'svelte';
@@ -10,6 +11,9 @@
   let error=$state('');
   const submit:SubmitFunction=({cancel})=>{
     if(busy){cancel();return;}
+    if((fileInput.files?.[0]?.size??0)>MAX_DATABASE_UPLOAD_BYTES){
+      cancel();error=`Choose a file up to ${RESTORE_LIMIT_MB} MB.`;return;
+    }
     busy=true;error='';
     return async({result,update})=>{
       try{
@@ -34,7 +38,7 @@
 <button bind:this={trigger} type="button" class="secondary" aria-haspopup="dialog" onclick={openDialog}>Restore {label}…</button>
 <dialog bind:this={dialog} class="confirm-dialog database-restore-dialog" aria-labelledby={titleId} oncancel={dismissDialog} onkeydown={dialogKeydown} onclose={restoreFocus}>
   <form method="POST" use:enhance={submit} aria-busy={busy} action={format==='json'?'?/import':'?/restoreDatabase'} enctype="multipart/form-data" class="database-restore-form">
-    <div class="confirm-dialog-body"><h2 id={titleId}>Restore {label}</h2><p>Current data will be backed up, then replaced with this ANII backup. Maximum file size: 10 MB.</p><label>ANII {label}<input bind:this={fileInput} type="file" name="file" accept={format==='json'?'.json,application/json':'.db,application/vnd.sqlite3,application/octet-stream'} required></label><label>Type RESTORE to confirm<input name="confirmation" required pattern="RESTORE" autocomplete="off"></label></div>
+    <div class="confirm-dialog-body"><h2 id={titleId}>Restore {label}</h2><p>Current data will be backed up, then replaced with this ANII backup. Choose a file up to {RESTORE_LIMIT_MB} MB.</p><label>ANII {label}<input bind:this={fileInput} type="file" name="file" accept={format==='json'?'.json,application/json':'.db,application/vnd.sqlite3,application/octet-stream'} required></label><label>Type RESTORE to confirm<input name="confirmation" required pattern="RESTORE" autocomplete="off"></label></div>
     {#if error}<p class="notice error" role="alert">{error}</p>{/if}
     <div class="confirm-dialog-actions"><button type="button" class="secondary" disabled={busy} onclick={closeDialog}>Cancel</button><button class="confirm-danger" disabled={busy}>{busy?'Restoring…':'Back up and restore database'}</button></div>
   </form>

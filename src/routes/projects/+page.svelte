@@ -1,10 +1,21 @@
 <script lang="ts">
+  import { projectCompletionLabel } from '$lib/domain/project-history';
+  import { untrack } from 'svelte';
+  import { afterNavigate } from '$app/navigation';
   import { resolve } from '$app/paths';
   import QuickAdd from '$lib/components/QuickAdd.svelte';
-  import ProjectEditor from '$lib/components/ProjectEditor.svelte';
+  import { SvelteMap } from 'svelte/reactivity';
+  import ProjectEditor, { type RenameDraft } from '$lib/components/ProjectEditor.svelte';
   import { durationEstimateLabel, projectTone } from '$lib/presentation/task';
   let {data,form}=$props();
-  let expanded=$derived(data.showCompleted);
+  // A data refresh after Save must leave the renamed project visible.
+  let expanded=$state(untrack(()=>data.showCompleted));
+  afterNavigate(({from,to})=>{
+    // The offline shell has no previous URL on its initial navigation.
+    if(from?.url?.searchParams.get('showCompleted')!==to?.url?.searchParams.get('showCompleted'))
+      expanded=data.showCompleted;
+  });
+  const drafts=new SvelteMap<string|number,RenameDraft>();
 </script>
 <svelte:head><title>Projects · ANII</title></svelte:head>
 {#snippet projectCard(project:import('$lib/server/repository').ProjectView)}
@@ -12,13 +23,13 @@
           <a class="project-card-link" href={resolve(`/projects/${project.id}`)} aria-labelledby={`project-title-${project.id}`}></a>
           <div class="project-card-heading">
             <h2 id={`project-title-${project.id}`}>{project.name}</h2>
-            <ProjectEditor {project} />
+            <ProjectEditor {project} {drafts} onrestore={()=>{if(project.state==='archived')expanded=true;}} />
           </div>
           <dl class="project-stats">
             <div><dt>Tasks</dt><dd>{project.open_count}</dd></div>
             <div><dt>Remaining time</dt><dd>{durationEstimateLabel(project.remaining_minutes,Boolean(project.remaining_open_ended))}</dd></div>
           </dl>
-          {#if project.state==='archived'}<p class="project-completed-date">Completed{project.completed_at?` ${new Date(project.completed_at.replace(' ','T')+'Z').toLocaleDateString()}`:''}</p>
+          {#if project.state==='archived'}<p class="project-completed-date">Completed {projectCompletionLabel(project)}</p>
           {:else if project.next_task}<p class="project-next"><span>Next</span>{project.next_task}</p>{/if}
         </article>
 {/snippet}
@@ -58,6 +69,11 @@
   .project-card:has(.project-card-link:hover), .project-card:has(.project-card-link:focus-visible) { background: var(--accent-fill); box-shadow: 0 3px 10px rgb(0 0 0 / .08); }
   .project-card-link { cursor: pointer; }
   .project-card-heading :global(.project-name-editor > summary) { position: relative; z-index: 2; }
+  /* An open editor must reserve space before the sticky creation form. */
+  .project-card-heading:has(:global(.project-name-editor[open])) { display: block; }
+  .project-card-heading:has(:global(.project-name-editor[open])) h2 { margin-inline-end: 3rem; }
+  .project-card-heading :global(.project-name-editor[open] > summary) { position: absolute; inset-inline-end: 0; top: 0; }
+  .project-card-heading :global(.project-name-editor[open] > .project-name-panel) { position: relative; top: auto; margin-top: 1rem; }
   .project-card h2 { min-width: 0; margin: 0; overflow-wrap: anywhere; }
   .project-stats { grid-template-columns: minmax(0, 1fr); gap: .5rem; }
   .project-stats > div { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }

@@ -1,11 +1,33 @@
 import { test, expect } from 'vitest';
 import { GET, POST } from '../../src/routes/api/mobile/[view]/+server';
-import { createTask, createProfile, getTask, getNow, today } from '../../src/lib/server/repository';
+import { createProject, getProject, setProjectCompleted, createTask, createProfile, getBacklog, getTask, getNow, today } from '../../src/lib/server/repository';
+import { taskActions } from '../../src/lib/server/task-actions';
 import { shiftDate } from '../../src/lib/calendar';
 function event(view:string, body?:unknown, profile=1, query='') {
   const url=new URL(`http://localhost/api/mobile/${view}${query?'?'+query:''}`);
   return {params:{view},url,cookies:{get:()=>String(profile)},request:new Request(url,body===undefined?{}:{method:'POST',headers:{'content-type':'application/json','x-anii-client':'android-v1'},body:JSON.stringify(body)})} as any;
 }
+test.each(['web','android'])('%s accepts only the public key of the actual task',async transport=>{
+  const target=createTask({title:'Key target'}),other=createTask({title:'Unrelated'});
+  const tasks=getBacklog();
+  const key=(id:number)=>tasks.find(t=>t.id===id)!.key;
+  const web=taskActions('backlog');
+  for(const action of ['edit','schedule','plan','state','deleteTask'] as const){
+    const field=action==='plan'||action==='schedule'?'taskId':'id';
+    const send=async(taskKey:string)=>{
+      const fields={id:String(other),taskId:String(other),[field]:String(target),taskKey,
+        title:'Changed',state:'completed',assigneeId:'1',planned:'true',planDate:today()};
+      const request=event('backlog',{action,fields});
+      if(transport==='android')return (await POST(request)).status;
+      request.request=new Request(request.url,{method:'POST',body:new URLSearchParams(fields)});
+      const result=await web[action](request);
+      return result && 'success' in result && result.success ? 200 : result?.status;
+    };
+    expect(await send(key(other))).toBe(400);
+    expect(await send(key(target))).toBe(200);
+    expect(getTask(other)).toMatchObject({title:'Unrelated',state:'open'});
+  }
+});
 test('native queue and completion share web domain behavior and profile attribution',async()=>{
   const profile=createProfile(`Mobile ${crypto.randomUUID()}`),id=createTask({title:`Mobile task ${crypto.randomUUID()}`});
   const fields={profileId:String(profile),planDate:today(),taskId:String(id),planned:'true'};
@@ -74,4 +96,42 @@ test('web-backed native creation records the active profile and filters active a
   const completed=await read(`creator=${creator}&assignee=${other}`);
   expect(completed.tasks).toEqual([]);expect(completed.completedTasks.map((t:any)=>t.id)).toEqual([task.id]);
   expect((await read(`creator=${other}&assignee=${other}`)).completedTasks).toEqual([]);
+});
+
+test.each(['edit','schedule','plan','state','deleteTask'])('mobile %s accepts only the intended Task key',async(action)=>{
+  const id=createTask({title:'Keyed'}),other=createTask({title:'Untouched'});
+  const {data:{tasks}}=await (await GET(event('backlog'))).json();
+  const key=(target:number)=>tasks.find((t:{id:number})=>t.id===target).key;
+  const submit=(taskKey:string)=>POST(event('backlog',{action,fields:{
+    id:String(id),taskId:String(id),taskKey,title:'New',assigneeId:'1',state:'completed',planDate:today(),
+  }}));
+  expect((await submit(key(other))).status).toBe(400);
+  expect(getTask(id)).toMatchObject({title:'Keyed',state:'open',start_date:null});
+  expect((await submit(key(id))).status).toBe(200);
+});
+
+test.each(['delete', 'complete'])('direct Project %s preserves a newer completion', async action => {
+  const id = createProject('Trip ' + crypto.randomUUID());
+  setProjectCompleted(id, true);
+  const page = await (await GET(event('project', undefined, 1, 'id=' + id))).json();
+  expect.soft(page.data.project.stateVersion).toBe(1);
+  setProjectCompleted(id, false);
+  setProjectCompleted(id, true);
+  const send = (stateVersion: string) => POST(event('project', {
+    action, fields: {id: String(id), completed: 'false', stateVersion},
+  }, 1, 'id=' + id));
+  expect((await send('1')).status).toBe(400);
+  expect(getProject(id)).toMatchObject({state: 'archived', stateVersion: 3});
+  expect((await send('3')).status).toBe(200);
+  expect(getProject(id)?.state).toBe(action === 'complete' ? 'active' : undefined);
+});
+
+test('Project list and detail choose their own target and reject stale deletion names',async()=>{
+  const id=String(createProject('Garden')), other=String(createProject('Errands'));
+  const post=(view:string,action:string,fields:Record<string,string>)=>POST(event(view,{action,fields},1,'id='+other));
+  expect((await post('projects','rename',{id,name:'Greenhouse'})).status).toBe(200);
+  expect((await post('project','rename',{id,name:'Travel'})).status).toBe(200);
+  expect((await post('projects','delete',{id,baseName:'Garden'})).status).toBe(400);
+  expect(getProject(Number(id))?.name).toBe('Greenhouse');
+  expect(getProject(Number(other))?.name).toBe('Travel');
 });

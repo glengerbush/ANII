@@ -1,21 +1,25 @@
 <script module lang="ts">
   import type { TaskState } from '$lib/domain/rules';
   export type ScheduleTask = {
-    id: number; title: string; state: TaskState; project_names: string[];
+    id: number; key: string; title: string; state: TaskState; project_names: string[];
     start_date: string | null; assignee_id: number | null; assignee_name: string | null;
   };
 </script>
 
 <script lang="ts">
-  import { deserialize } from '$app/forms';
+  import { composingText } from '$lib/keyboard';
+  import { observeSchedule, writeSchedule, type ScheduleActor } from '$lib/schedule-draft';
+  import { planForms } from '$lib/plan-form';
+  import { submitChange } from '$lib/save-receipt';
   import { invalidateAll } from '$app/navigation';
   import { resolve } from '$app/paths';
   import { tick } from 'svelte';
+  const planForm = planForms();
 
   let { tasks, profiles, activeProfile }: {
     tasks: ScheduleTask[];
     profiles: { id: number; name: string }[];
-    activeProfile: { id: number; name: string };
+    activeProfile: ScheduleActor;
   } = $props();
   let dialog: HTMLDialogElement;
   let searchInput = $state<HTMLInputElement>();
@@ -26,10 +30,14 @@
   let query = $state('');
   let startDate = $state('');
   let editing = $state<ScheduleTask | null>(null);
+  let bases=new Map<string,ReturnType<typeof observeSchedule>>();
+  let author=$state.raw<ScheduleActor>();
+  const otherAuthor=$derived(author && author.key!==activeProfile.key);
   let assigneeId = $state('everyone');
   let assigneeFor = $state<number | null>(null);
   let busy = $state(false);
   let error = $state('');
+  let refreshNotice = $state('');
   let matches = $derived.by(() => {
     const terms = query.toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
     return tasks.filter(task => {
@@ -43,6 +51,9 @@
     returnFocus = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     startDate = date;
     editing = task;
+    author=activeProfile;
+    bases=new Map(tasks.map(item=>[item.key,observeSchedule(item,activeProfile)]));
+    if(task)bases.set(task.key,observeSchedule(task,activeProfile));
     assigneeId = task?.assignee_id == null ? 'everyone' : String(task.assignee_id);
     query = '';
     error = '';
@@ -53,25 +64,21 @@
   }
   function close() { if (!busy) dialog.close(); }
   async function save(taskId: number, assignee: string, remove = false) {
-    if (busy || (!remove && editing?.state === 'completed')) return;
+    if (busy || otherAuthor || (!remove && editing?.state === 'completed')) return;
     busy = true;
     error = '';
-    const form = new FormData();
-    form.set('profileId', String(activeProfile.id));
-    form.set('taskId', String(taskId));
-    form.set('startDate', startDate);
-    form.set('assigneeId', assignee);
+    const original = editing ?? tasks.find(task => task.id === taskId);
+    const base=original && bases.get(original.key);
+    if(!original || !base){busy=false;error='Tasks changed. Reopen the picker before saving.';return;}
     try {
-      const response = await fetch(`${resolve('/calendar')}?/${remove ? 'unschedule' : 'schedule'}`, {
-        method: 'POST', body: form, headers: { 'x-sveltekit-action': 'true' }
-      });
-      const result = deserialize(await response.text());
-      if (result.type !== 'success') {
-        error = result.type === 'failure' && result.data && 'error' in result.data
-          ? String(result.data.error) : 'Could not save the schedule. Please try again.';
-        return;
-      }
-      await invalidateAll();
+      const form=planForm(original.key);
+      const current=editing ? tasks.find(t=>t.key===original.key) ?? original : original;
+      writeSchedule(form,{...base,date:startDate,assignee:remove?'none':assignee},current,activeProfile);
+      const result = await submitChange(
+        `${resolve('/calendar')}?/${remove ? 'unschedule' : 'schedule'}`, form, invalidateAll
+      );
+      if (!result.saved) { error = result.error; return; }
+      refreshNotice = result.error;
       dialog.close();
     } catch {
       error = 'Could not save the schedule. Check your connection and try again.';
@@ -85,6 +92,7 @@
     if (assigneeFor !== null) resultsList?.querySelector<HTMLButtonElement>(`#assignees-${id} button`)?.focus();
   }
   function searchKeydown(event: KeyboardEvent) {
+    if (composingText(event)) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -99,6 +107,7 @@
   }
 </script>
 
+{#if refreshNotice}<p class="notice" role="alert">{refreshNotice}</p>{/if}
 <dialog bind:this={dialog} class="schedule-picker" aria-labelledby="schedule-picker-title"
   oncancel={event => { if (busy) event.preventDefault(); }}
   onclose={() => returnFocus?.focus()}>
@@ -106,6 +115,9 @@
     <h2 id="schedule-picker-title">{editing?.state === 'completed' ? 'Completed task schedule' : editing ? 'Edit schedule' : dateLabel}</h2>
     <button type="button" class="icon" aria-label="Close schedule picker" disabled={busy} onclick={close}>×</button>
   </header>
+  {#if otherAuthor}
+    <p class="notice error" role="alert">Switch back to {author?.name} in the other tab to continue, or close and reopen this picker.</p>
+  {/if}
   {#if editing}
     <form class="schedule-editor" onsubmit={event => { event.preventDefault(); if (editing) void save(editing.id, assigneeId); }} aria-busy={busy}>
       <p class="editing-title">{editing.title}</p>
@@ -114,24 +126,24 @@
         <p class="muted">This task is completed. Reopen it in Backlog to change its date or assignee. You can still remove its schedule.</p>
         <dl class="schedule-summary"><div><dt>Start date</dt><dd>{dateLabel}</dd></div><div><dt>Assigned to</dt><dd>{editing.assignee_name ?? 'Everyone'}</dd></div></dl>
       {:else}
-      <label>Start date<input bind:this={dateInput} type="date" bind:value={startDate} required={assigneeId!=='none'} disabled={busy}></label>
-      <label>Assigned to<select bind:value={assigneeId} disabled={busy} onchange={(event) => editing && save(editing.id, event.currentTarget.value)}>
-        <option value="none">No one</option>
+      <label>Start date<input bind:this={dateInput} type="date" bind:value={startDate} required disabled={busy||otherAuthor}></label>
+      <label>Assigned to<select bind:value={assigneeId} disabled={busy||otherAuthor} onchange={(event) => editing && save(editing.id, event.currentTarget.value)}>
+        <option value="none">No one (remove schedule)</option>
         {#each profiles as profile (profile.id)}<option value={String(profile.id)}>{profile.name}{profile.id === activeProfile.id ? ' (you)' : ''}</option>{/each}
         <option value="everyone">Everyone</option>
       </select></label>
       {/if}
       {#if error}<p class="notice error" role="alert">{error}</p>{/if}
       <div class="editor-actions">
-        <button bind:this={removeButton} type="button" class="secondary danger" disabled={busy} onclick={() => editing && save(editing.id, assigneeId, true)}>Remove schedule</button>
-        {#if editing.state !== 'completed'}<button disabled={busy}>{busy ? 'Saving…' : 'Save'}</button>{:else}<span role="status">{busy ? 'Removing…' : ''}</span>{/if}
+        <button bind:this={removeButton} type="button" class="secondary danger" disabled={busy||otherAuthor} onclick={() => editing && save(editing.id, assigneeId, true)}>Remove schedule</button>
+        {#if editing.state !== 'completed'}<button disabled={busy||otherAuthor}>{busy ? 'Saving…' : 'Save'}</button>{:else}<span role="status">{busy ? 'Removing…' : ''}</span>{/if}
       </div>
     </form>
   {:else}
     <div class="search-box">
       <input bind:this={searchInput} type="search" bind:value={query} aria-label="Search tasks" placeholder="Search tasks…" autocomplete="off" disabled={busy} onkeydown={searchKeydown}>
     </div>
-    <div class="results" bind:this={resultsList} aria-busy={busy}>
+    <div class="results" bind:this={resultsList} aria-busy={busy} inert={otherAuthor}>
       {#each matches as task (task.id)}
         <div class="result">
           <div class="result-row">
@@ -140,7 +152,7 @@
               {#if task.project_names.length}<small>{task.project_names.join(' · ')}</small>{/if}
               {#if task.start_date}<small>Scheduled {task.start_date} · {task.assignee_name ?? 'Everyone'}</small>{/if}
             </button>
-            <button type="button" class="assign-button secondary" disabled={busy} aria-label={`Assign ${task.title} to another user, Everyone, or No one`} title="Choose assignee" aria-expanded={assigneeFor === task.id} aria-controls={`assignees-${task.id}`} onclick={() => toggleAssignees(task.id)}>
+            <button type="button" class="assign-button secondary" disabled={busy} aria-label={`Assign ${task.title} to another user or Everyone`} title="Choose assignee" aria-expanded={assigneeFor === task.id} aria-controls={`assignees-${task.id}`} onclick={() => toggleAssignees(task.id)}>
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="9" cy="7" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2M19 8v6m-3-3h6"/></svg>
               <span aria-hidden="true">⌄</span>
             </button>
@@ -151,7 +163,7 @@
                 <button type="button" class="secondary" disabled={busy} onclick={() => save(task.id, String(profile.id))}>{profile.name}{profile.id === activeProfile.id ? ' (you)' : ''}</button>
               {/each}
               <button type="button" class="secondary" disabled={busy} onclick={() => save(task.id, 'everyone')}>Everyone</button>
-              <button type="button" class="secondary" disabled={busy} onclick={() => save(task.id, 'none')}>No one</button>
+              {#if task.start_date}<button type="button" class="secondary" disabled={busy} onclick={() => save(task.id, 'none')}>No one (remove schedule)</button>{/if}
             </div>
           {/if}
         </div>

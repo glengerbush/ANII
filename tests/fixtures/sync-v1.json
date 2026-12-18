@@ -1,0 +1,23 @@
+{
+  "bootstrap": {"version":1,"type":"pull","since":null},
+  "push": {
+    "version":1,
+    "type":"push",
+    "identity":{"serverId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","generation":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+    "deviceId":"cccccccccccccccccccccccccccccccc",
+    "commands":[{
+      "operationId":"dddddddddddddddddddddddddddddddd",
+      "sequence":1,
+      "day":"2026-01-15",
+      "actor":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "action":{
+        "kind":"createTask",
+        "publicId":"11111111111111111111111111111111",
+        "title":"Book train",
+        "queue":true,
+        "project":{"publicId":"22222222222222222222222222222222","name":"Trip"}
+      }
+    }]
+  },
+  "expectedChanges":["projects","task_placements","task_projects","task_schedules","tasks"]
+}

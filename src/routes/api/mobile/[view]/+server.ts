@@ -1,8 +1,10 @@
 import { error, isActionFailure, isHttpError, isRedirect, json, type Action, type RequestEvent } from '@sveltejs/kit';
 import { version } from '../../../../../package.json';
-import { activeProfileId, PROFILE_COOKIE } from '$lib/server/profiles';
+import { activeProfileId, PROFILE_COOKIE, profileKey } from '$lib/server/profiles';
+import { database } from '$lib/server/db';
+import { status } from '$lib/server/sync/read';
 import { executeTask, taskOperation, type TaskFields } from '$lib/server/task-operations';
-import { getProfile, getSettings, listProfiles, today, getMessagePage } from '$lib/server/repository';
+import { currentPlanId, getProfile, getSettings, listProfiles, today, getMessagePage } from '$lib/server/repository';
 import * as now from '../../../now/+page.server';
 import * as backlog from '../../../backlog/+page.server';
 import * as projects from '../../../projects/+page.server';
@@ -37,8 +39,9 @@ export async function GET(event: RequestEvent) {
     const data = view === 'settings' ? {} : view === 'chat'
       ? getMessagePage(event.url.searchParams.has('before') ? Number(event.url.searchParams.get('before')) : undefined)
       : await (viewFor(view).load as (event: unknown) => unknown)(context);
-    return json({ apiVersion: 1, serverVersion: version, currentDate: today(),
-      profiles: listProfiles(), activeProfile: getProfile(activeProfileId(event.cookies)), settings: getSettings(), data },
+    const person=activeProfileId(event.cookies);
+    return json({ apiVersion: 1, planId: currentPlanId(), planRevision: status(database.sqlite).cursor, serverVersion: version, currentDate: today(),
+      profiles: listProfiles(), activeProfile: {...getProfile(person),key:profileKey(person)}, settings: getSettings(), data },
     { headers: { 'cache-control': 'no-store' } });
   } catch (cause) { return failure(cause); }
 }
@@ -57,6 +60,11 @@ export async function POST(event: RequestEvent) {
     for (const value of Object.values(body.fields)) {
       if (typeof value !== 'string') error(400, 'Action fields must be strings.');
     }
+    if (body.fields.planId !== undefined && body.fields.planId !== currentPlanId())
+      error(409, 'The plan changed. Refresh before saving.');
+    if (view==='now' && body.action==='concern' &&
+      ['planId','actorKey','taskKey','taskRevision','planRevision'].some(key=>!body.fields[key]))
+      error(409,'Run Check plan again before applying this suggestion.');
     const operation = taskOperation(view,body.action);
     if (operation) {
       try {

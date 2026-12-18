@@ -58,8 +58,10 @@ jobs:
           restore-keys: |
             gradle-java17-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle.properties', 'android/gradle/wrapper/gradle-wrapper.properties') }}-
             gradle-java17-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install shared planner build tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Install Android SDK packages
-        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"'
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
       - name: Build and verify signed Android app
         env:
           ANII_KEYSTORE_BASE64: ${{ secrets.ANII_KEYSTORE_BASE64 }}

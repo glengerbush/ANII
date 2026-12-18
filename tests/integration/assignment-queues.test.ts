@@ -11,9 +11,13 @@ beforeEach(()=>{vi.useFakeTimers();vi.setSystemTime(new Date(`${day}T12:00:00Z`)
 afterEach(()=>{db.close();vi.useRealTimers();});
 const ids=(profile:number)=>plan.view(profile).now.map(t=>t.taskId);
 
-test('queueing another person’s task shares it instead of taking it away',()=>{
+test('Queue up protects an active personal assignment and shares a future one',()=>{
  const other=createProfile('Other',db),third=createProfile('Third',db),id=createTask({title:'Shared work'},db);
- plan.queue(other,id);plan.queue(1,id);
+ plan.queue(other,id);
+ expect(()=>plan.queue(1,id)).toThrow(/queue/i);
+ expect(ids(other)).toEqual([id]);expect(ids(1)).toEqual([]);
+ plan.assign(id,other,'2026-12-01');
+ plan.queue(1,id);
  expect(getTask(id,db)?.assignee_id).toBeNull();
  for(const profile of [1,other,third])expect(ids(profile)).toEqual([id]);
  plan.hide(1,id);

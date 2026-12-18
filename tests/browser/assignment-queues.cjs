@@ -5,7 +5,7 @@ const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
 (async()=>{
  const browser=await chromium.launch({headless:true});
  try{
-  const page=await browser.newPage({extraHTTPHeaders:{origin}});page.setDefaultTimeout(10000);
+  const page=await browser.newPage({serviceWorkers:'block',extraHTTPHeaders:{origin}});page.setDefaultTimeout(10000);
   const errors=[];page.on('pageerror',error=>errors.push(error.message));
   const title=`Assignment ${Date.now()}`,otherName=`Other ${Date.now()}`;
   await page.request.post(origin+'/profile',{form:{intent:'create',name:otherName,returnTo:'/backlog'}});
@@ -13,10 +13,17 @@ const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
   const owner=state.activeProfile.id,other=state.profiles.find(p=>p.name===otherName).id;
   await page.request.post(origin+'/backlog?/create',{form:{title}});
   const list=await (await page.request.get(origin+'/api/mobile/backlog')).json();const id=list.data.tasks.find(t=>t.title===title).id;
-  await page.request.post(origin+'/backlog?/plan',{form:{taskId:String(id),planned:'true'}});
   await page.goto(origin+'/backlog');await page.waitForLoadState('networkidle');
   const card=page.locator(`[data-task-id="${id}"]`);
   await card.getByRole('button',{name:`Edit ${title}`,exact:true}).click();
+  const date=card.getByLabel('Start date');
+  await date.fill('2099-01-01');
+  await card.getByRole('button',{name:'Save schedule'}).click();
+  await card.getByRole('alert').filter({hasText:'Choose a profile or Everyone'}).waitFor();
+  assert.equal(await date.inputValue(),'2099-01-01');
+  assert.equal(await card.locator('.task-save [role=status]').innerText(),'Unsaved changes');
+  await card.getByRole('button',{name:'Discard schedule changes'}).click();
+  assert.equal(await date.inputValue(),'');
   await card.locator('select[name=assigneeId]').selectOption(String(other));
   // Selecting the assignee must save without a separate schedule submission.
   const ownerLabel=card.getByRole('button',{name:otherName+"'s queue",exact:true});
@@ -47,7 +54,7 @@ const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
   assert.equal(await mobileOwner('project?id='+project.id),otherName);
   await page.setViewportSize({width:375,height:812});
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
-  const otherContext=await browser.newContext({extraHTTPHeaders:{origin}});
+  const otherContext=await browser.newContext({serviceWorkers:'block',extraHTTPHeaders:{origin}});
   await otherContext.request.post(origin+'/profile',{form:{profileId:String(other)}});
   await otherContext.request.post(origin+'/now?/remove',{form:{id:String(id),profileId:String(other),planDate:state.currentDate}});
   await page.reload();await page.waitForLoadState('networkidle');

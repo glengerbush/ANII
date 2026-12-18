@@ -9,7 +9,7 @@ import { restoreDatabaseBytes } from '../../src/lib/server/database-restore';
 import { actions as todayActions } from '../../src/routes/now/+page.server';
 import { actions as backlogActions } from '../../src/routes/backlog/+page.server';
 import { actions as projectActions } from '../../src/routes/projects/[id]/+page.server';
-import { addToPlan, applySanityChoice, buildSanityContext, createProfile, createTask, exportData, getSettings, getStartWarnings, getTask, getNow, importData, saveSettings, updateTask } from '../../src/lib/server/repository';
+import { scheduleTask, addToPlan, applySanityChoice, buildSanityContext, createProfile, createTask, exportData, getSettings, getStartWarnings, getTask, getNow, importData, saveSettings, updateTask } from '../../src/lib/server/repository';
 
 const date='2026-08-05';const open:Array<ReturnType<typeof createDatabase>>=[];const directories:string[]=[];
 function fresh(path=':memory:'){const db=createDatabase(path);open.push(db);return db;}
@@ -42,7 +42,11 @@ describe('deadline estimates and recovery',()=>{
     expect(getStartWarnings(date,sqlite)[0]).toMatchObject({taskId:id,startBy:date,planned:false});expect(getStartWarnings(date,sqlite,other)[0].planned).toBe(true);
     expect(buildSanityContext(date,sqlite).startWarnings[0].taskId).toBe(id);
     updateTask(id,{remainingEffortMinutes:60},sqlite);expect(()=>applySanityChoice(id,'Start',date,sqlite)).toThrow(/no longer/);
-    updateTask(id,{remainingEffortMinutes:3360},sqlite);applySanityChoice(id,'Start',date,sqlite);
+    updateTask(id,{remainingEffortMinutes:3360},sqlite);
+    expect(()=>applySanityChoice(id,'Start',date,sqlite)).toThrow(/queue/i);
+    expect(getTask(id,sqlite)?.assignee_id).toBe(other);
+    scheduleTask(id,'2026-08-06',other,sqlite);
+    applySanityChoice(id,'Start',date,sqlite);
     expect(getNow(date,sqlite)).toMatchObject([{id,section:'also'}]);expect(getNow(date,sqlite,other)).toMatchObject([{id,section:'focus'}]);
     expect(getTask(id,sqlite)?.assignee_id).toBeNull();
     expect(()=>applySanityChoice(id,'Start',date,sqlite)).toThrow(/already/);
@@ -66,7 +70,24 @@ describe('deadline forms and sanity flow',()=>{
     let sent:any;vi.stubGlobal('fetch',vi.fn(async(_url,init)=>{sent=JSON.parse(JSON.parse(init.body).messages[0].content.split('\n\n').at(-1));return chatResponse('{"concerns":[]}');}));
     await (todayActions.sanity as any)({cookies,request:new Request('http://localhost/now?/sanity',{method:'POST',body:new URLSearchParams({profileId:String(profile)})})});expect(sent.startWarnings).toMatchObject([{taskId:id,effortMinutes:3360}]);
     const body=new FormData();body.set('taskId',String(id));body.set('profileId',String(profile));body.set('planDate',date);body.set('choice','Start');
+    const {tasks,...stamp}=offline.origin;
+    for(const [key,value] of Object.entries({...stamp,...tasks[id]}))body.set(key,String(value));
     expect(await (todayActions.concern as any)({cookies,request:new Request('http://localhost/now?/concern',{method:'POST',body})})).toMatchObject({startWarnings:[{taskId:id,planned:true}]});
     expect(getNow(date,undefined,profile)).toMatchObject([{id,section:'also'}]);
   });
+});
+
+test('deadline forecasts handle a deep chain without overflowing the call stack', async () => {
+  const {forecastDeadlines} = await import('$lib/domain/deadlines');
+  const tasks = Array.from({length: 5000}, (_, index) => ({
+    id: index + 1, title: String(index + 1), state: 'open' as const,
+    due_at: index === 0 ? '2026-08-06' : null, duration_bucket: null,
+    remaining_effort_minutes: 2, lead_time_days: 1,
+  }));
+  const edges = tasks.slice(1).map(t => ({ task_id: t.id - 1, prerequisite_task_id: t.id }));
+  const [result] = forecastDeadlines(tasks, edges, date, 480, 0);
+  expect(result).toMatchObject({taskId: 1, leadDays: 5000, effortMinutes: 10000});
+  expect(result.prerequisites).toHaveLength(4999);
+  expect(() => forecastDeadlines(tasks, [...edges, {task_id: 5000, prerequisite_task_id: 1}], date, 480, 0))
+    .toThrow('Dependency cycle');
 });

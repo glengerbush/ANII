@@ -1,5 +1,13 @@
 import { isActionFailure, redirect, type Action } from '@sveltejs/kit';
 
+import { checkPlan } from '$lib/domain/plan-identity';
+import { currentPlanId } from './repository';
+
+// A restore may reuse every numeric ID on an already displayed page.
+export function checkFormPlan(data:FormData) {
+  if(data.has('planId')) checkPlan(String(data.get('planId')),currentPlanId());
+}
+
 /** Native saves end with GET; enhanced forms keep their result data and errors. */
 export function redirectAfterSave<T extends Record<string, Action>>(actions:T, resultActions:readonly (keyof T)[]=[]):T {
   return Object.fromEntries(Object.entries(actions).map(([name,action])=>[name,async(event)=>{

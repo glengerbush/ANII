@@ -4,7 +4,7 @@ const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
 (async()=>{
  const browser=await chromium.launch();
  try{
-  const page=await browser.newPage({viewport:{width:1440,height:1000}});page.setDefaultTimeout(15000);const errors=[];page.on('pageerror',e=>errors.push(e.message));
+  const page=await browser.newPage({serviceWorkers:'block',extraHTTPHeaders:{origin},viewport:{width:1440,height:1000}});page.setDefaultTimeout(15000);const errors=[];page.on('pageerror',e=>errors.push(e.message));
   const prefix=`Review ${Date.now()}`,assigned=prefix+' assigned',unassigned=prefix+' unassigned';
   const navigate=async path=>{await page.goto(origin+path);await page.waitForLoadState('networkidle');};
   await page.request.post(origin+'/projects?/create',{form:{name:prefix}});await navigate('/projects');
@@ -18,7 +18,8 @@ const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
   await navigate('/projects');assert.equal(await page.getByRole('button',{name:'Mark complete',exact:true}).count(),0);assert.equal(await page.locator('.project-card input[type="checkbox"]').count(),0);
   await page.getByRole('link',{name:prefix,exact:true}).click();await page.waitForLoadState('networkidle');
   const complete=page.getByRole('button',{name:'Mark complete',exact:true});
-  const titleBounds=await page.getByRole('heading',{name:prefix,exact:true}).boundingBox(),buttonBounds=await complete.boundingBox();assert(buttonBounds.x>titleBounds.x+titleBounds.width);
+  await complete.waitFor();
+  const titleBounds=await page.getByRole('heading',{name:prefix,exact:true}).evaluate(el=>el.getBoundingClientRect().toJSON()),buttonBounds=await complete.evaluate(el=>el.getBoundingClientRect().toJSON());assert(buttonBounds.x>titleBounds.x+titleBounds.width);
   await page.screenshot({path:'/tmp/anii-project-complete-button.png'});
   await page.setViewportSize({width:390,height:844});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await page.screenshot({path:'/tmp/anii-project-complete-mobile.png'});await page.setViewportSize({width:1440,height:1000});
   await complete.click();await page.waitForLoadState('networkidle');await page.getByRole('button',{name:'Reopen project',exact:true}).waitFor();await navigate('/projects');

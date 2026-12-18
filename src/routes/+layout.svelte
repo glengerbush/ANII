@@ -1,12 +1,14 @@
 <script lang="ts">
   import '../app.css';
+  import SyncStatus from '$lib/components/SyncStatus.svelte';
   import MobileNavigation from '$lib/components/MobileNavigation.svelte';
   import TaskSaveGuard from '$lib/components/TaskSaveGuard.svelte';
+  import { CaptureDraft, captureEditor, captureKey } from '$lib/capture-draft';
   import { TaskSaveGroup } from '$lib/task-autosave';
   import { setTaskSaves } from '$lib/task-save-context';
   import { page } from '$app/state';
   import { deserialize } from '$app/forms';
-  import { invalidateAll } from '$app/navigation';
+  import { invalidate, invalidateAll } from '$app/navigation';
   import { asset, resolve } from '$app/paths';
   import { tick, onMount } from 'svelte';
   import { calendarDate } from '$lib/calendar';
@@ -15,7 +17,37 @@
   import { consumeAiStream, type AiActivityEvent } from '$lib/ai-stream';
   const taskSaves=setTaskSaves(new TaskSaveGroup());
   let { data, children } = $props();
+  let switchError=$state(''),switching=false;
+  async function switchSettings(event:SubmitEvent){
+    const form=event.target;
+    if(event.defaultPrevented || page.url.pathname!=='/settings' || !(form instanceof HTMLFormElement) ||
+       form.action!==location.origin+resolve('/profile'))return;
+    event.preventDefault();
+    if(switching)return;
+    switching=true;switchError='';
+    try{
+      const response=await fetch(form.action,{method:'POST',body:new FormData(form),
+        headers:{'x-anii-switch':'true','x-sveltekit-action':'true'},redirect:'manual'});
+      if(response.type==='opaqueredirect')await invalidate('app:appearance');
+      else if(!response.ok)throw Error();
+      else window.dispatchEvent(new Event('anii-sync'));
+    }catch{switchError='Could not switch profiles. Check your connection and try again.';}
+    finally{switching=false;}
+  }
   onMount(()=>{
+    // Native and enhanced POST forms also belong to the displayed plan.
+    function stamp(event:FormDataEvent){
+      const form=event.target;
+      if(!(form instanceof HTMLFormElement) || form.method!=='post' || !form.action.startsWith(location.origin+'/'))return;
+      const body=event.formData;
+      // Chat can stay open across a layout refresh. A decision belongs to
+      // the history that supplied the message, even after a restore.
+      const origin=form.closest<HTMLElement>('[data-history-plan]')?.dataset.historyPlan;
+      if(!body.has('planId'))body.set('planId',origin || data.planId);
+      if(!body.has('profileId'))body.set('profileId',String(data.activeProfile.id));
+    }
+    document.addEventListener('formdata',stamp,true);
+    document.addEventListener('submit',switchSettings);
     let refreshing=false;
     async function refreshDate(){
       if(refreshing||calendarDate(data.timeZone)===data.currentDate)return;
@@ -24,20 +56,22 @@
     const timer=setInterval(()=>void refreshDate(),15_000);
     const visible=()=>{if(document.visibilityState==='visible')void refreshDate();};
     document.addEventListener('visibilitychange',visible);
-    return ()=>{clearInterval(timer);document.removeEventListener('visibilitychange',visible);};
+    return ()=>{document.removeEventListener('submit',switchSettings);document.removeEventListener('formdata',stamp,true);clearInterval(timer);document.removeEventListener('visibilitychange',visible);};
   });
   let profileReturnTo=$derived.by(()=>{
     const url=new URL(page.url);if(url.pathname==='/calendar')url.searchParams.delete('profile');
     return `${url.pathname}${url.search}`;
   });
+  let offline=$state(false);
   let chatOpen = $state(false);
   let mobileModal = $state(false);
   let chatTrigger: HTMLButtonElement;
   let chatPanel: HTMLElement;
   let messagesPanel: HTMLElement;
-  let captureInput: HTMLTextAreaElement;
+  let captureInput=$state<HTMLTextAreaElement>();
   const links=[['/now','Now'],['/backlog','Backlog'],['/projects','Projects'],['/chores','Chores'],['/calendar','Calendar'],['/completed','Completed']] as const;
   let messages=$state.raw<any[]>([]);
+  let historyPlan=$state('');
   const messageBubbles=$derived.by(()=>{
     const groups=new Map<number,{id:number;role:string;content:string;proposals:any[]}>();
     for(const row of messages){
@@ -105,6 +139,11 @@
       const url=resolve('/chat/messages')+(older&&nextCursor?`?before=${nextCursor}`:'');
       const response=await fetch(url);if(!response.ok)throw new Error();
       const result=await response.json();
+      if(result.planId!==data.planId || (older && result.planId!==historyPlan)){
+        messages=[];nextCursor=null;historyError='The plan changed. Refresh before reviewing messages.';
+        return;
+      }
+      historyPlan=result.planId;
       messages=older?[...result.messages,...messages]:result.messages;nextCursor=result.nextCursor;
       await tick();if(older)messagesPanel.scrollTop+=messagesPanel.scrollHeight-oldHeight;else scrollMessagesToEnd();
     }catch{historyError='Could not load chat history. Check your connection and retry.';}
@@ -115,17 +154,43 @@
     try { return JSON.parse(String(raw ?? '{}')) as any; }
     catch { return {}; }
   }
+  let editorId=$state('');
+  let journal:CaptureDraft|undefined;
+  let draftWarning=$state('');
+  const capturePrefix=$derived(captureKey(data.planId,data.activeProfile.key,editorId));
+  function captureDraft(input:HTMLTextAreaElement){
+    editorId ||= captureEditor();
+    journal=undefined;
+    draftWarning='';
+    const unavailable=()=>{draftWarning='Draft recovery unavailable. Keep this tab open until sent.';};
+    try{
+      journal=new CaptureDraft(capturePrefix,localStorage);
+      input.value=journal.text;
+    }catch{unavailable();}
+    const save=()=>{try{journal?.update(input.value);}catch{unavailable();}};
+    input.addEventListener('input',save);
+    return {destroy:()=>input.removeEventListener('input',save)};
+  }
   async function submitChat(event: SubmitEvent) {
-    event.preventDefault();if(sending||deletingMessage!==null||retryingMessage!==null)return;
+    event.preventDefault();if(!captureInput||sending||deletingMessage!==null||retryingMessage!==null)return;
     const form=event.currentTarget as HTMLFormElement;
-    const submitted=String(new FormData(form).get('content')??'');
+    const body=new FormData(form),input=captureInput,draft=journal,revision=draft?.revision;
+    const submitted=input.value;
+    body.set('actorKey',data.activeProfile.key);
     sending=true;chatError='';chatAiError='';chatStatus='';deleteStatus='';deleteError='';
     aiStarted=Date.now();aiStatus='Saving your message…';aiThinking='';
     try{
-      const response=await fetch(resolve('/chat/run'),{method:'POST',body:new FormData(form)});
+      const response=await fetch(resolve('/chat/run'),{method:'POST',body});
       await consumeAiStream(response,event=>{
         activity(event);
-        if(event.type==='saved'){form.reset();chatStatus='Message saved.';messages=[...messages,{id:event.messageId,role:'user',content:submitted}];}
+        if(event.type==='saved'){
+          // Switching profiles and back can remount the same revision while a send is pending.
+          const owner=revision && journal?.revision===revision?journal:draft;
+          try{if(owner && revision)owner.saved(revision);}catch{draftWarning='Message sent. This browser could not remove its draft.';}
+          if(captureInput && captureInput.value===submitted && !owner?.revision &&
+            (input===captureInput || (owner && owner===journal)))captureInput.value='';
+          if(body.get('planId')!==data.planId)return;
+          chatStatus='Message saved.';messages=[...messages,{id:event.messageId,role:'user',content:submitted}];}
         if(event.type==='error'){aiStatus='AI could not finish.';chatAiError=event.error.message;}
         if(event.type==='done'){aiStatus='AI finished.';chatStatus=event.result.proposalCount?'Review the proposed changes before accepting.':event.result.message?'':'No changes suggested.';}
       });
@@ -142,7 +207,16 @@
     try{
       const response=await fetch(form.action,{method:'POST',body:new FormData(form),headers:{'x-sveltekit-action':'true'}});
       const result=deserialize(await response.text());
-      if(result.type==='failure'||result.type==='error'){chatError=result.type==='failure'?String(result.data?.error):'Could not update the proposal. Try again.';return;}
+      if(result.type==='failure'||result.type==='error'){
+        chatError=result.type==='failure'?String(result.data?.error):'Could not update the proposal. Try again.';
+        const revised=result.type==='failure'?result.data?.reviewRequired as {id:number;payload:string}|undefined:undefined;
+        if(revised && revised.id===proposalId && proposal && historyPlan===data.planId && messages.includes(proposal)){
+          // Keep the current page of history and require another deliberate acceptance.
+          messages=messages.map(m=>m===proposal?{...m,payload:revised.payload}:m);
+          chatStatus='';
+        }else if(action.has('/accept'))await loadMessages();
+        return;
+      }
       if(action.has('/accept')||action.has('/reject')){
         chatStatus=action.has('/accept')?(proposal?.kind==='task_changes'?'Changes accepted.':'Task accepted.'):'Proposal dismissed.';
         chatAiError='';
@@ -190,11 +264,13 @@
     <nav>{#each links as link (link[0])}<a class:active={isActive(link[0])} aria-current={isActive(link[0])?'page':undefined} href={resolve(link[0])}>{link[1]}</a>{/each}</nav>
     <nav class="rail-bottom"><a class:active={page.url.pathname==='/settings'} href={resolve('/settings')}>Settings</a></nav>
   </aside>
-  <main inert={chatOpen&&mobileModal}>{@render profilePicker(true)}<button class="chat-toggle capture-toggle" aria-label={chatOpen?'Close capture chat':'Open capture chat'} title={chatOpen?'Close capture chat':'Open capture chat'} aria-expanded={chatOpen} aria-controls="capture-chat" onclick={toggleChat}>{@render captureIcon()}</button>{@render children()}</main>
+  <main inert={chatOpen&&mobileModal}>{@render profilePicker(true)}<button class="chat-toggle capture-toggle" aria-label={chatOpen?'Close capture chat':'Open capture chat'} title={chatOpen?'Close capture chat':'Open capture chat'} aria-expanded={chatOpen} aria-controls="capture-chat" onclick={toggleChat}>{@render captureIcon()}</button>{#if switchError}<p class="danger" role="alert">{switchError}</p>{/if}<SyncStatus {capturePrefix} bind:offline profileId={data.activeProfile.id} />{#key data.planId}{@render children()}{/key}</main>
   <aside bind:this={chatPanel} id="capture-chat" class="chat" aria-label="Capture chat" role={mobileModal?'dialog':'complementary'} aria-modal={mobileModal&&chatOpen?'true':undefined}>
-    <header><div><strong>Capture</strong><small>{data.aiOnline?'AI ready':'AI offline · manual app available'}</small></div><button class="icon" aria-label="Close chat" onclick={closeChat}>×</button></header>
-    <div bind:this={messagesPanel} class="messages" aria-busy={historyBusy}>
-      {#if chatOpen}
+    <header><div><strong>Capture</strong><small>{offline?'Offline · drafts stay on this device':data.aiOnline?'AI ready':'AI offline · manual app available'}</small></div><button class="icon" aria-label="Close chat" onclick={closeChat}>×</button></header>
+    <div bind:this={messagesPanel} data-history-plan={historyPlan} class="messages" aria-busy={historyBusy}>
+      {#if chatOpen && historyPlan && historyPlan!==data.planId}
+        <button class="secondary chat-history-action" onclick={()=>loadMessages()}>Reload messages for this plan</button>
+      {:else if chatOpen}
       {#if historyBusy}<p role="status">Loading history…</p>{/if}
       {#if historyError}<p class="danger" role="alert">{historyError}</p><button class="secondary chat-history-action" onclick={()=>loadMessages()}>Retry history</button>{/if}
       {#if nextCursor}<button class="secondary chat-history-action" disabled={historyBusy||deletingMessage!==null} onclick={()=>loadMessages(true)}>Load older messages</button>{/if}
@@ -220,13 +296,13 @@
           {#each bubble.proposals as message (message.proposal_id)}
             {@const parsed=payload(message.payload)}
             {#if message.kind==='task_changes'}<AiChanges plan={parsed} />{:else}<div class="proposal-title"><small>Proposed task</small><strong>{parsed.title ?? 'Untitled proposal'}</strong>{#if parsed.details}<span>{parsed.details}</span>{/if}</div>{/if}
-            {#if message.status==='pending'}<div class="actions"><form method="POST" onsubmit={submitProposal} action={`${resolve('/chat')}?/accept`}><input type="hidden" name="reviewVersion" value="3"><input type="hidden" name="id" value={message.proposal_id}><button disabled={proposalBusy||deletingMessage!==null||retryingMessage!==null}>{message.kind==='task_changes'?'Accept changes':'Accept'}</button></form>{#if message.kind!=='task_changes'}<details><summary>Edit</summary><form method="POST" onsubmit={submitProposal} action={`${resolve('/chat')}?/edit`} class="stack"><input type="hidden" name="id" value={message.proposal_id}><label>Title<input name="title" value={parsed.title??''} required></label><label>Details<textarea name="details" rows="2">{parsed.details??''}</textarea></label><button class="secondary" disabled={proposalBusy||deletingMessage!==null||retryingMessage!==null}>Save edit</button></form></details>{/if}<form method="POST" onsubmit={submitProposal} action={`${resolve('/chat')}?/reject`}><input type="hidden" name="id" value={message.proposal_id}><button class="secondary" disabled={proposalBusy||deletingMessage!==null||retryingMessage!==null}>Dismiss</button></form></div>{:else}<small>{message.status}{message.result_id?` · task #${message.result_id}`:''}</small>{/if}
+            {#if message.status==='pending'}<div class="actions"><form method="POST" onsubmit={submitProposal} action={`${resolve('/chat')}?/accept`}><input type="hidden" name="reviewVersion" value="3"><input type="hidden" name="reviewToken" value={parsed.reviewToken??''}><input type="hidden" name="id" value={message.proposal_id}><button disabled={proposalBusy||deletingMessage!==null||retryingMessage!==null}>{message.kind==='task_changes'?'Accept changes':'Accept'}</button></form>{#if message.kind!=='task_changes'}<details><summary>Edit</summary><form method="POST" onsubmit={submitProposal} action={`${resolve('/chat')}?/edit`} class="stack"><input type="hidden" name="id" value={message.proposal_id}><label>Title<input name="title" value={parsed.title??''} required></label><label>Details<textarea name="details" rows="2">{parsed.details??''}</textarea></label><button class="secondary" disabled={proposalBusy||deletingMessage!==null||retryingMessage!==null}>Save edit</button></form></details>{/if}<form method="POST" onsubmit={submitProposal} action={`${resolve('/chat')}?/reject`}><input type="hidden" name="id" value={message.proposal_id}><button class="secondary" disabled={proposalBusy||deletingMessage!==null||retryingMessage!==null}>Dismiss</button></form></div>{:else}<small>{message.status}{message.result_id?` · task #${message.result_id}`:''}</small>{/if}
           {/each}
         </article>
       {/each}
       {/if}
     </div>
-    <form class="composer" method="POST" action={`${resolve('/chat')}?/send`} onsubmit={submitChat}><AiActivity busy={sending||retryingMessage!==null} startedAt={aiStarted} status={aiStatus} thinking={aiThinking} />{#if deleteError}<p class="chat-feedback danger" role="alert">{deleteError}</p><button type="button" class="secondary" disabled={historyBusy||deletingMessage!==null} onclick={()=>loadMessages()}>Refresh history</button>{/if}{#if deleteStatus}<p class="chat-feedback muted" role="status">{deleteStatus}</p>{/if}<label for="capture">Message</label><textarea bind:this={captureInput} id="capture" name="content" rows="3" required readonly={sending} placeholder="Write anything…"></textarea><button disabled={sending||historyBusy||deletingMessage!==null||retryingMessage!==null}>{sending?'Working…':chatError?'Retry send':'Send'}</button>{#if chatStatus}<p class="chat-feedback muted" role="status">{chatStatus}</p>{/if}{#if chatAiError}<p class="chat-feedback danger" role="alert">{chatAiError}</p>{/if}{#if chatError}<p class="chat-feedback danger" role="alert">{chatError}</p><button type="button" class="secondary" disabled={historyBusy} onclick={()=>loadMessages()}>Refresh history</button>{/if}</form>
+    <form class="composer" method="POST" action={`${resolve('/chat')}?/send`} onsubmit={submitChat}><AiActivity busy={sending||retryingMessage!==null} startedAt={aiStarted} status={aiStatus} thinking={aiThinking} />{#if deleteError}<p class="chat-feedback danger" role="alert">{deleteError}</p><button type="button" class="secondary" disabled={historyBusy||deletingMessage!==null} onclick={()=>loadMessages()}>Refresh history</button>{/if}{#if deleteStatus}<p class="chat-feedback muted" role="status">{deleteStatus}</p>{/if}<label for="capture">Message</label>{#key data.planId+data.activeProfile.key}<textarea use:captureDraft bind:this={captureInput} id="capture" name="content" rows="3" required readonly={sending} placeholder="Write anything…"></textarea>{/key}{#if draftWarning}<p role="alert" class="danger">{draftWarning}</p>{/if}<button disabled={offline||sending||historyBusy||deletingMessage!==null||retryingMessage!==null}>{sending?'Working…':chatError?'Retry send':'Send'}</button>{#if chatStatus}<p class="chat-feedback muted" role="status">{chatStatus}</p>{/if}{#if chatAiError}<p class="chat-feedback danger" role="alert">{chatAiError}</p>{/if}{#if chatError}<p class="chat-feedback danger" role="alert">{chatError}</p><button type="button" class="secondary" disabled={historyBusy} onclick={()=>loadMessages()}>Refresh history</button>{/if}</form>
   </aside>
 
 </div>

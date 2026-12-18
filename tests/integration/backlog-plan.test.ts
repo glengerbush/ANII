@@ -3,7 +3,7 @@ import { actions, load } from '../../src/routes/backlog/+page.server';
 import { database } from '../../src/lib/server/db';
 import { scheduleTask, addToPlan, createProfile, createTask, getNow, getTask, today, setTaskState } from '../../src/lib/server/repository';
 
-test('backlog adds one task to the selected profile without moving existing Focus',async()=>{
+test('backlog protects an active owner until explicitly shared and preserves Focus',async()=>{
   const profile=createProfile(`Backlog ${crypto.randomUUID()}`);
   const otherProfile=createProfile(`Other ${crypto.randomUUID()}`);
   const focus=createTask({title:'Keep this Focus'});
@@ -18,6 +18,10 @@ test('backlog adds one task to the selected profile without moving existing Focu
     addToPlan(task,undefined,'focus',undefined,otherProfile);
     const view=()=>(load as any)({cookies,url:new URL('http://localhost/backlog?q=Add')});
     expect(view().plannedTaskIds).toEqual([focus]);
+    await expect(submit(task)).resolves.toMatchObject({status:400,data:{error:expect.stringMatching(/queue/i)}});
+    expect(getTask(task)?.assignee_id).toBe(otherProfile);
+    expect(view().plannedTaskIds).toEqual([focus]);
+    scheduleTask(task,today(),null);
     await expect(submit(task)).resolves.toMatchObject({success:true,plannedTaskId:task});
     await expect(submit(focus)).resolves.toMatchObject({success:true});
     await expect(submit(task)).resolves.toMatchObject({success:true});

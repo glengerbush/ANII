@@ -1,4 +1,7 @@
 <script lang="ts">
+  import {resolve} from '$app/paths';
+  import {page} from '$app/state';
+  import QuickAdd from '$lib/components/QuickAdd.svelte';
   import {afterNavigate, beforeNavigate, goto} from '$app/navigation';
   import {onDestroy, untrack} from 'svelte';
   import {getTaskSaves} from '$lib/task-save-context';
@@ -9,6 +12,12 @@
   type Filters={q:string;project:string;state:string;due:string;assignee:string;creator:string};
   function serverFilters():Filters{return {q:data.filters.q,project:String(data.filters.project??''),state:data.filters.state??'',due:data.filters.due?'1':'',assignee:String(data.filters.assignee??''),creator:String(data.filters.creator??'')};}
   let filters=$state<Filters>(untrack(serverFilters));
+  // A refresh can remove a Profile or remap a local Project ID. Follow the
+  // resolved filter while preserving a newer selection awaiting navigation.
+  function selected(key:'project'|'assignee'|'creator'){
+    return filters[key]===page.url.searchParams.get(key)
+      ? String(data.filters[key]??'') : filters[key];
+  }
   let filtering=$state(false);
   let filterError=$state('');
   const taskSaves=getTaskSaves();
@@ -38,11 +47,16 @@
         if(!await taskSaves.flush()){filterError='Save your task edits before changing filters.';return;}
         if(currentEpoch!==epoch)return;
         if(currentRevision!==revision)continue;
+        for(const key of ['project','assignee','creator'] as const)filters[key]=selected(key);
         const url=new URL(window.location.href);
-        for(const key of ['q','project','state','due','assignee','creator'] as const){if(filters[key])url.searchParams.set(key,filters[key]);else url.searchParams.delete(key);}
+        for(const key of ['q','project','state','due','assignee','creator'] as const){
+          const value=filters[key];
+          if(value)url.searchParams.set(key,value);else url.searchParams.delete(key);
+        }
         requestedUrl=url.href;
-        // This URL comes from location and already includes the configured base path.
-        await goto(url,{replaceState:true,keepFocus:true,noScroll:true});
+        const path = url.search ? `/backlog?${url.searchParams}${url.hash}` as const
+          : url.hash ? `/backlog#${url.hash.slice(1)}` as const : '/backlog';
+        await goto(resolve(path),{replaceState:true,keepFocus:true,noScroll:true});
         applied=currentRevision;
       }
     }catch{filterError='Could not update filters. Try changing the filter again.';}
@@ -63,7 +77,7 @@
 </script>
 <svelte:head><title>Backlog · ANII</title></svelte:head>
 <section class="page wide backlog-page"><header class="page-header"><div><h1>Backlog</h1></div></header>
-{#if form?.error}<p class="notice error" role="alert">{form.error}</p>{/if}
+{#if form?.error&&form?.quickAddTitle===undefined}<p class="notice error" role="alert">{form.error}</p>{/if}
 <div class="task-filters">
   <form method="GET" class="backlog-filters" onsubmit={(event)=>{event.preventDefault();changeFilters();}} aria-busy={filtering}>
     <div class="filter-field filter-search">
@@ -71,16 +85,16 @@
       <input id="filter-q" type="search" name="q" bind:value={filters.q} oninput={()=>changeFilters(true)} placeholder="Title or notes">
     </div>
     <div class="filter-field">
-      <div class="filter-heading"><label for="filter-project">Project</label>{#if filters.project}<button type="button" class="clear-filter" aria-label="Clear project filter" title="Clear project filter" onclick={()=>clearFilter('project')}>×</button>{/if}</div>
-      <select id="filter-project" name="project" bind:value={filters.project} onchange={()=>changeFilters()}><option value="">All</option><option value="none">None</option>{#each data.projects as project (project.id)}<option value={String(project.id)}>{project.name}</option>{/each}</select>
+      <div class="filter-heading"><label for="filter-project">Project</label>{#if selected('project')}<button type="button" class="clear-filter" aria-label="Clear project filter" title="Clear project filter" onclick={()=>clearFilter('project')}>×</button>{/if}</div>
+      <select id="filter-project" name="project" bind:value={()=>selected('project'), value=>filters.project=value} onchange={()=>changeFilters()}><option value="">All</option><option value="none">None</option>{#each data.projects as project (project.id)}<option value={String(project.id)}>{project.name}</option>{/each}</select>
     </div>
     <div class="filter-field">
-      <div class="filter-heading"><label for="filter-assignee">Assigned to</label>{#if filters.assignee}<button type="button" class="clear-filter" aria-label="Clear assignment filter" title="Clear assignment filter" onclick={()=>clearFilter('assignee')}>×</button>{/if}</div>
-      <select id="filter-assignee" name="assignee" bind:value={filters.assignee} onchange={()=>changeFilters()}><option value="">All</option><option value="everyone">Everyone</option><option value="unassigned">Unassigned</option>{#each data.profiles as profile (profile.id)}<option value={String(profile.id)}>{profile.name}</option>{/each}</select>
+      <div class="filter-heading"><label for="filter-assignee">Assigned to</label>{#if selected('assignee')}<button type="button" class="clear-filter" aria-label="Clear assignment filter" title="Clear assignment filter" onclick={()=>clearFilter('assignee')}>×</button>{/if}</div>
+      <select id="filter-assignee" name="assignee" bind:value={()=>selected('assignee'), value=>filters.assignee=value} onchange={()=>changeFilters()}><option value="">All</option><option value="everyone">Everyone</option><option value="unassigned">Unassigned</option>{#each data.profiles as profile (profile.id)}<option value={String(profile.id)}>{profile.name}</option>{/each}</select>
     </div>
     <div class="filter-field">
-      <div class="filter-heading"><label for="filter-creator">Created by</label>{#if filters.creator}<button type="button" class="clear-filter" aria-label="Clear creator filter" title="Clear creator filter" onclick={()=>clearFilter('creator')}>×</button>{/if}</div>
-      <select id="filter-creator" name="creator" bind:value={filters.creator} onchange={()=>changeFilters()}><option value="">All</option><option value="unknown">Unknown</option>{#each data.profiles as profile (profile.id)}<option value={String(profile.id)}>{profile.name}</option>{/each}</select>
+      <div class="filter-heading"><label for="filter-creator">Created by</label>{#if selected('creator')}<button type="button" class="clear-filter" aria-label="Clear creator filter" title="Clear creator filter" onclick={()=>clearFilter('creator')}>×</button>{/if}</div>
+      <select id="filter-creator" name="creator" bind:value={()=>selected('creator'), value=>filters.creator=value} onchange={()=>changeFilters()}><option value="">All</option><option value="unknown">Unknown</option>{#each data.profiles as profile (profile.id)}<option value={String(profile.id)}>{profile.name}</option>{/each}</select>
     </div>
     <div class="filter-field">
       <div class="filter-heading"><label for="filter-state">State</label>{#if filters.state}<button type="button" class="clear-filter" aria-label="Clear state filter" title="Clear state filter" onclick={()=>clearFilter('state')}>×</button>{/if}</div>
@@ -108,7 +122,7 @@
     </section>
   {/each}
 {:else}<div class="empty">{#if filtered}<p>No tasks match these filters.</p><p>Clear a filter above to see more tasks.</p>{:else}<p>No unfinished tasks. Add a task below, then use Queue up to plan it.</p><a href="#backlog-title">Add your first task</a>{/if}</div>{/if}
-<form method="POST" action="?/create" class="quick-add"><input type="hidden" name="profileId" value={data.activeProfile.id}><label for="backlog-title">Add to backlog</label><input id="backlog-title" name="title" required placeholder="New task"><button>Add</button></form>
+<QuickAdd backlog initialTitle={form?.quickAddTitle} error={form?.quickAddTitle!==undefined?form.error:undefined}/>
 <CompletedTasks profileId={data.activeProfile.id} planDate={data.date} tasks={data.completedTasks} allTasks={data.allTasks} projects={data.projects} profiles={data.profiles} taskMeta={data.taskMeta} {stateAction} initialOpen={data.showCompleted} />
 </section>
 

@@ -1,3 +1,5 @@
+import { database } from '$lib/server/db';
+import { status } from '$lib/server/sync/read';
 import type {Handle} from '@sveltejs/kit';
 import {appRequestGate,requestGateMode} from '$lib/server/request-gate';
 
@@ -15,6 +17,9 @@ export const handle:Handle=async({event,resolve})=>{
       },
       async cancel(reason){cancelling=true;try{await reader.cancel(reason);}finally{release();}}
     });
-    return new Response(body,{status:response.status,statusText:response.statusText,headers:response.headers});
+    const headers=new Headers(response.headers);
+    if(event.request.method==='POST' && ['/now','/chat','/settings'].includes(event.url.pathname))
+      headers.set('X-ANII-Revision',JSON.stringify(status(database.sqlite)));
+    return new Response(body,{status:response.status,statusText:response.statusText,headers});
   }catch(error){release();throw error;}
 };

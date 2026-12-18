@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { actions, load } from '../../src/routes/completed/+page.server';
 import { database } from '../../src/lib/server/db';
-import { createProfile, createProject, createTask, getTask, setTaskState } from '../../src/lib/server/repository';
+import { createProfile, createProject, deleteProject, createTask, getTask, setTaskState } from '../../src/lib/server/repository';
 
 const profiles:number[]=[];const tasks:number[]=[];const projects:number[]=[];
 beforeEach(()=>{vi.useFakeTimers();vi.setSystemTime(new Date(2026,7,6,12));});
@@ -51,4 +51,20 @@ test('editing and reopening a completed task preserve filters and guard the acti
   await expect(submit('state',{state:'open',planDate:'2026-08-05'})).resolves.toMatchObject({status:400});expect(getTask(id)?.state).toBe('completed');
   await expect(submit('state',{state:'open',planDate:'2026-08-06'})).rejects.toMatchObject({status:303,location:`/completed?${query}`});
   expect(getTask(id)?.state).toBe('open');expect(view(owner,'?mode=all').tasks).toEqual([]);
+});
+
+test('deleting a selected Project leaves Completed search scoped to the remaining text', () => {
+  const owner = profile();
+  const project = createProject('Archive ' + crypto.randomUUID());
+  projects.push(project);
+  const chosen = task('Book tickets', '', project);
+  const unrelated = task('Pack');
+  for (const id of [chosen, unrelated]) setTaskState(id, 'completed', undefined, owner);
+  const query = '?mode=all&q=Book&project=' + project;
+  expect(view(owner, query).filters.project).toBe(project);
+  deleteProject(project);
+  expect(view(owner, query)).toMatchObject({
+    filters: {q: 'Book', project: undefined},
+    tasks: [{id: chosen}],
+  });
 });

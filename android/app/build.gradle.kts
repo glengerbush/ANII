@@ -4,7 +4,7 @@ val releaseVersion = (JsonSlurper().parse(rootProject.file("../package.json")) a
 val numbers = releaseVersion.split('.').map(String::toInt)
 android {
     namespace = "org.anii.app"
-    compileSdk = 35
+    compileSdk = 36
     defaultConfig {
         applicationId = "org.anii.app"
         minSdk = 26
@@ -15,7 +15,6 @@ android {
     }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
-    kotlinOptions { jvmTarget = "17" }
     signingConfigs {
         create("release") {
             System.getenv("ANII_KEYSTORE")?.let { storeFile = file(it) }
@@ -31,6 +30,8 @@ android {
     packaging { resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }
 }
 dependencies {
+    implementation("io.github.dokar3:quickjs-kt:1.0.1")
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation(platform("androidx.compose:compose-bom:2025.04.01"))
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.compose.material3:material3")
@@ -44,3 +45,17 @@ dependencies {
     androidTestImplementation("androidx.test:runner:1.6.2")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
+
+val plannerAssets = layout.buildDirectory.dir("generated/planner")
+val buildPlanner by tasks.registering(Exec::class) {
+    workingDir(rootProject.file(".."))
+    inputs.files(fileTree("../../src/lib/offline"),file("../../src/lib/calendar.ts"),fileTree("../../src/lib/domain"),file("../../package-lock.json"))
+    outputs.dir(plannerAssets)
+    // Android builds run independently of SvelteKit and its generated path aliases.
+    commandLine("node_modules/.bin/esbuild", "src/lib/offline/engine.ts", "--bundle", "--platform=neutral",
+        "--tsconfig-raw={}", "--alias:\$lib=./src/lib",
+        "--format=iife", "--global-name=Planner", "--target=es2020", "--outfile=${plannerAssets.get().asFile}/planner.js")
+}
+android.sourceSets["main"].assets.srcDir(plannerAssets)
+tasks.named("preBuild") { dependsOn(buildPlanner) }
+kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }

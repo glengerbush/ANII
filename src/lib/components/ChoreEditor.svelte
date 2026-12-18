@@ -1,17 +1,22 @@
 <script lang="ts">
-  import { deserialize } from '$app/forms';
+  import { planForms } from '$lib/plan-form';
+  import { submitChange } from '$lib/save-receipt';
   import { invalidateAll } from '$app/navigation';
   import { onMount, untrack } from 'svelte';
   import { describeChoreRule, type ChoreDefinition, type ChoreRule } from '$lib/domain/chores';
   type Profile = {id:number; name:string};
-  let {chore,profiles,date,profileId,onclose}:{chore?:ChoreDefinition;profiles:Profile[];date:string;profileId:number;onclose:()=>void}=$props();
+  let {chore,profiles,date,profileId,onclose}:{chore?:ChoreDefinition;profiles:Profile[];date:string;profileId:number;onclose:(notice?:string)=>void}=$props();
   const uid=$props.id();
+  const formData=planForms();
+  const author=untrack(()=>profileId);
   onMount(()=>document.getElementById(`${uid}-title`)?.focus());
   const originalRevision=untrack(()=>chore?.revision);
   let title=$state(untrack(()=>chore?.title??''));
   let notes=$state(untrack(()=>chore?.notes??''));
   let rule=$state<ChoreRule>(untrack(()=>chore?structuredClone(chore.rule):{startDate:date,frequency:'daily',interval:1,weekdays:[],monthDays:[],months:[]}));
   let assigneeIds=$state<number[]>(untrack(()=>[...(chore?.assigneeIds??[])]));
+  const missing=$derived(assigneeIds.filter(id=>!profiles.some(p=>p.id===id)));
+  function removeMissing(){assigneeIds=assigneeIds.filter(id=>!missing.includes(id));error='';}
   let busy=$state(false), error=$state('');
   const weekdays=[{id:1,name:'Monday'},{id:2,name:'Tuesday'},{id:3,name:'Wednesday'},{id:4,name:'Thursday'},{id:5,name:'Friday'},{id:6,name:'Saturday'},{id:0,name:'Sunday'}];
   const months=['January','February','March','April','May','June','July','August','September','October','November','December'];
@@ -30,26 +35,26 @@
   function moveAssignee(index:number,offset:number){const next=[...assigneeIds];[next[index],next[index+offset]]=[next[index+offset],next[index]];assigneeIds=next;}
   function profileName(id:number){return profiles.find(profile=>profile.id===id)?.name??'Unavailable profile';}
   async function save(event:SubmitEvent){
-    event.preventDefault();if(busy)return;busy=true;error='';
+    event.preventDefault();if(busy||missing.length)return;busy=true;error='';
     try{
-      const body=new FormData(event.currentTarget as HTMLFormElement);
-      const response=await fetch(chore?'?/edit':'?/create',{method:'POST',body,headers:{'x-sveltekit-action':'true'}});
-      const result=deserialize(await response.text());
-      if(result.type!=='success'){error=result.type==='failure'&&result.data&&'error' in result.data?String(result.data.error):'Could not save this chore. Your edits are here; try again.';return;}
-      await invalidateAll();onclose();
-    }catch{error='Could not save this chore. Your edits are here; check your connection and try again.';}
+      const body=formData(undefined,event.currentTarget as HTMLFormElement);
+      const result=await submitChange(chore?'?/edit':'?/create',body,invalidateAll);
+      if(result.saved)onclose(result.error);
+      else error=result.error;
+    }
     finally{busy=false;}
   }
 </script>
 
 <form class="chore-editor" method="POST" action={chore?'?/edit':'?/create'} onsubmit={save} aria-busy={busy} aria-labelledby={`${uid}-heading`}>
   <h2 id={`${uid}-heading`}>{chore?'Edit chore':'New chore'}</h2>
-  <input type="hidden" name="profileId" value={profileId}>
+  <input type="hidden" name="profileId" value={author}>
+  {#if chore?.key}<input type="hidden" name="choreKey" value={chore.key}>{/if}
   {#if chore}<input type="hidden" name="id" value={chore.id}><input type="hidden" name="revision" value={originalRevision}>{/if}
   <input type="hidden" name="rule" value={JSON.stringify(rule)}>
   <input type="hidden" name="assigneeIds" value={JSON.stringify(assigneeIds)}>
   <fieldset class="editor-fields" disabled={busy}>
-    <label for={`${uid}-title`}>Chore<input id={`${uid}-title`} name="title" bind:value={title} required maxlength="240" placeholder="Wash the dishes"></label>
+    <label for={`${uid}-title`}>Chore<input id={`${uid}-title`} name="title" bind:value={title} required maxlength="300" placeholder="Wash the dishes"></label>
     <label for={`${uid}-notes`}>Notes <span class="optional">Optional</span><textarea id={`${uid}-notes`} name="notes" bind:value={notes} rows="2" placeholder="Anything helpful to remember"></textarea></label>
     <fieldset class="presets"><legend>Schedule presets</legend><div class="preset-options">{#each presets as item (item.id)}<button type="button" class="secondary" onclick={()=>preset(item.id)}>{item.name}</button>{/each}</div><small>Choosing a preset replaces the schedule selections below. Twice a month uses the 1st and 15th.</small></fieldset>
     <div class="recurrence-fields">
@@ -65,12 +70,16 @@
     </details>
     <p class="schedule-summary"><strong>{describeChoreRule(rule)}</strong><br><small>All selected filters apply together.</small></p>
     <fieldset class="filter-options"><legend>Who does it?</legend><p class="hint">Leave everyone unchecked for Everyone. Select one person for a fixed assignment, or several to take turns after completion, in order.</p><div class="choices">{#each profiles as profile (profile.id)}<label class="choice"><input type="checkbox" checked={assigneeIds.includes(profile.id)} onchange={()=>toggleAssignee(profile.id)}>{profile.name}</label>{/each}</div>
+      {#if missing.length}
+        <p role="alert">An assigned profile is no longer available. Remove it and review the assignment before saving.</p>
+        <button type="button" class="secondary" onclick={removeMissing}>Remove unavailable profiles</button>
+      {/if}
       {#if assigneeIds.length>1}<h3>Rotation order</h3><ol class="rotation">{#each assigneeIds as id,index (id)}<li><span>{profileName(id)}</span><div class="actions"><button type="button" class="secondary compact-action" disabled={index===0} aria-label={`Move ${profileName(id)} earlier in rotation`} onclick={()=>moveAssignee(index,-1)}>Earlier</button><button type="button" class="secondary compact-action" disabled={index===assigneeIds.length-1} aria-label={`Move ${profileName(id)} later in rotation`} onclick={()=>moveAssignee(index,1)}>Later</button></div></li>{/each}</ol><small>The next person takes over after completion. Missed dates increase the outstanding count without changing whose turn it is.</small>{/if}
     </fieldset>
     {#if chore}<p class="hint">Schedule and rotation changes start tomorrow. Existing due chores keep their dates and assignments.</p>{/if}
   </fieldset>
   {#if error}<p class="notice error" role="alert">{error}</p>{/if}
-  <div class="actions"><button disabled={busy}>{busy?'Saving…':chore?'Save chore':'Create chore'}</button><button type="button" class="secondary" disabled={busy} onclick={onclose}>Cancel</button></div>
+  <div class="actions"><button disabled={busy||missing.length>0}>{busy?'Saving…':chore?'Save chore':'Create chore'}</button><button type="button" class="secondary" disabled={busy} onclick={()=>onclose()}>Cancel</button></div>
 </form>
 
 <style>

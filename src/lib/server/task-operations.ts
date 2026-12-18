@@ -1,50 +1,38 @@
+import {checkPlan, checkSchedule, checkTask, ProfileChangedError} from '$lib/domain/plan-identity';
+import {compareTaskEdit, taskDelta, taskUpdate} from '$lib/domain/task-edit';
+import { taskValues } from '../domain/form-fields';
+import { placementMoves } from './task-reads';
+import { projectMoves, publicKey, taskStateVersion } from './db/sync-migration';
 import { database } from './db';
 import {
   addDependency, addTaskProject, addToPlan, assertCurrentDate, assignTask, createAndPlan,
   createProjectForTask, createTask, DEFAULT_PROFILE_ID, deleteTask, fallbackProfileId, getProfile,
-  getTask, moveBacklog, movePlan, moveProjectTask, removeDependency, removeFromPlan,
+  currentPlanId, getTask, moveBacklog, movePlan, moveProjectTask, removeDependency, removeFromPlan,
   removeTaskProject, reorderPlan, replaceDependency, setTaskState, today, unscheduleTask,
   updateTask, type Sqlite
 } from './repository';
 
-/** Transport-neutral fields preserve repeated values so web and native validation agree. */
-export type TaskFields = Readonly<Record<string, string | readonly string[]>>;
+import { checkCompletion, checkMove, taskIntent, type TaskFields, type TaskOperation } from '../domain/task-intent';
+export { taskOperation, taskOperations, type TaskFields, type TaskOperation, type TaskViewName } from '../domain/task-intent';
 export type TaskContext = { profileId?: number; projectId?: number };
 export type TaskResult = { success: true; plannedTaskId?: number; project?: { id:number; name:string } };
-const common = {
-  schedule:'schedule', state:'state', edit:'edit', deleteTask:'deleteTask', dependency:'dependency',
-  removeDependency:'removeDependency', addProject:'addProject', removeProject:'removeProject', createProjectTag:'createProjectTag'
-} as const;
-export const taskOperations = {
-  now:{...common, quickAdd:'quickAdd', section:'section', remove:'remove', reorder:'reorder', move:'moveNow'},
-  backlog:{...common, create:'create', plan:'plan', move:'moveBacklog'},
-  project:{...common, create:'createInProject', plan:'plan', move:'moveProject'},
-  completed:common,
-  calendar:{schedule:'schedule', unschedule:'unschedule'}
-} as const;
-export type TaskViewName = keyof typeof taskOperations;
-type Values<T> = T[keyof T];
-export type TaskOperation = Values<{[V in TaskViewName]: Values<typeof taskOperations[V]>}>;
-export function taskOperation(view:string, action:string):TaskOperation|undefined {
-  if (!Object.hasOwn(taskOperations,view)) return undefined;
-  const operations = taskOperations[view as TaskViewName];
-  return Object.hasOwn(operations,action) ? operations[action as keyof typeof operations] as TaskOperation : undefined;
-}
-
 /** Owns Task input validation and orchestration; adapters only decode/encode transport.
  * Planning retains ownership of Schedule, placement, daily visibility and Completion.
  */
 export function executeTask(operation:TaskOperation, fields:TaskFields, context:TaskContext={}, db:Sqlite=database.sqlite):TaskResult {
-  const has = (key:string) => Object.hasOwn(fields,key);
-  const values = (key:string):readonly string[] => !has(key) ? [] : typeof fields[key] === 'string' ? [fields[key] as string] : fields[key] as readonly string[];
-  const value = (key:string) => values(key)[0];
+  const input = taskValues(fields);
+  const has = (key:string) => Object.hasOwn(input,key);
+  const value = (key:string):string|undefined => input[key];
   const text = (key:string) => value(key) ?? '';
   const number = (key:string) => Number(value(key) ?? null);
+  let validatedProfile:number|undefined;
   const profile = () => {
+    if(validatedProfile!==undefined)return validatedProfile;
     const selected = context.profileId;
     const active = Number.isInteger(selected) && getProfile(selected!,db) ? selected! : fallbackProfileId(db);
     const id = Number(value('profileId') ?? selected ?? DEFAULT_PROFILE_ID);
-    if (!Number.isSafeInteger(id) || !getProfile(id,db) || id !== active) throw new Error('The profile changed or was deleted. Reload before making changes.');
+    if (!Number.isSafeInteger(id) || !getProfile(id,db) || id !== active) throw new ProfileChangedError();
+    validatedProfile=id;
     return id;
   };
   const date = (required=false) => assertCurrentDate(required ? text('planDate') : value('planDate'),db);
@@ -57,23 +45,49 @@ export function executeTask(operation:TaskOperation, fields:TaskFields, context:
     if (!Number.isSafeInteger(context.projectId) || context.projectId!<1) throw new Error('Project not found');
     return context.projectId!;
   };
+  if (has('profileId')) profile();
+  if (has('actorKey') && value('actorKey') !== publicKey(db,'profiles',profile())) throw new ProfileChangedError();
+  if (has('planId')) checkPlan(value('planId'),currentPlanId(db));
+  const intent = taskIntent(operation, input);
+  if (intent.taskId !== undefined) input[intent.idField] = intent.taskId;
+  if (has('taskKey')) {
+    checkTask(value('taskKey'),publicKey(db,'tasks',id(intent.idField)));
+  }
   switch (operation) {
     case 'edit': {
-      const hours=text('remainingHours').trim();
-      if (hours!=='' && (!Number.isFinite(Number(hours)) || Number(hours)<0 || Number(hours)>8760)) throw new Error('Remaining effort must be between 0 and 8760 hours');
-      updateTask(number('id'),{title:text('title'),details:text('details'),duration:text('duration'),dueAt:text('dueAt'),
-        remainingEffortMinutes:has('remainingHours')?(hours===''?null:Math.round(Number(hours)*60)):undefined,
-        leadTimeDays:has('leadTimeDays')?number('leadTimeDays'):undefined},db);
+      const taskId = id('id','Invalid task');
+      db.transaction(()=>{
+        const current = getTask(taskId,db);
+        if (!current || current.state==='dropped') throw Error('Task not found');
+        const delta=taskDelta({
+          title:text('title'),details:value('details'),duration:value('duration'),dueAt:value('dueAt'),
+          remainingHours:value('remainingHours'),leadTimeDays:value('leadTimeDays'),editBase:value('editBase')
+        }, current);
+        if (!delta) return;
+        const decision=compareTaskEdit(current,delta.base,delta.changes);
+        if (decision==='unchanged') return;
+        if (decision!=='apply') throw Error('This task changed on another device. Review the latest values before saving.');
+        updateTask(taskId,taskUpdate(delta.changes),db);
+      }).immediate();
       break;
     }
-    case 'state': {
-      const taskId=id('id','Invalid task'), state=text('state');
-      if (state!=='open' && state!=='completed') throw new Error('Unsupported task state');
-      const actor=profile();date();setTaskState(taskId,state,db,actor);break;
+    case 'state':
+    case 'deleteTask': {
+      const taskId = id('id','Invalid task');
+      db.transaction(() => {
+        const current = db.prepare(`SELECT ${taskStateVersion} FROM tasks t WHERE t.id=?`).pluck().get(taskId);
+        if (current === undefined) throw Error('Task not found');
+        checkCompletion(value('stateVersion'), Number(current));
+        if (operation === 'deleteTask') deleteTask(taskId, db);
+        else {
+          const actor = profile();
+          date();
+          setTaskState(taskId, intent.completed ? 'completed' : 'open', db, actor);
+        }
+      }).immediate();
+      break;
     }
-    case 'deleteTask': deleteTask(id('id','Invalid task'),db);break;
     case 'dependency': {
-      if (has('kind')) throw new Error('Dependency kinds are no longer supported. Reload and try again.');
       const taskId=id('taskId','Choose a task for this dependency.'), prerequisite=id('prerequisiteId','Choose a task for this dependency.');
       if (has('previousPrerequisiteId')) replaceDependency(taskId,number('previousPrerequisiteId'),prerequisite,db);
       else addDependency(taskId,prerequisite,db);
@@ -89,33 +103,53 @@ export function executeTask(operation:TaskOperation, fields:TaskFields, context:
     case 'create': createTask({title:text('title')},db,profile());break;
     case 'createInProject': createTask({title:text('title'),projectIds:[project()]},db,profile());break;
     case 'quickAdd': {const actor=profile();date();createAndPlan(text('title'),undefined,db,actor);break;}
+    case 'unschedule':
     case 'schedule': {
-      profile();const taskId=id('taskId'), raw=value('assigneeId');
-      if (raw==='none') {assignTask(taskId,'none',undefined,db);break;}
-      if (raw===undefined || raw==='') throw new Error('Choose a user, Everyone, or No one.');
-      assignTask(taskId,raw==='everyone'?null:Number(raw),has('startDate')?(text('startDate')||today(db)):undefined,db);
+      profile();date();const taskId=id('taskId'), raw=value('assigneeId');
+      db.transaction(()=>{
+        if(has('scheduleBase'))checkSchedule(value('scheduleBase'),getTask(taskId,db));
+        if(operation==='unschedule')return unscheduleTask(taskId,db);
+        if(raw==='none')return assignTask(taskId,'none',undefined,db);
+        assignTask(taskId,raw==='everyone'?null:Number(raw),has('startDate')?(text('startDate')||today(db)):undefined,db);
+      }).immediate();
       break;
     }
-    case 'unschedule': profile();unscheduleTask(id('taskId'),db);break;
     case 'plan': {
       const actor=profile(), day=date();
-      if (values('taskId').length!==1) throw new Error('Choose one task to update in Now.');
       const taskId=id('taskId','Choose one task to update in Now.'), task=getTask(taskId,db);
       if (!task || task.state!=='open') throw new Error('This task is no longer available. Refresh and try again.');
-      const planned=value('planned')??'true';
-      if (planned!=='true' && planned!=='false') throw new Error('Choose whether this task belongs in Now.');
-      if (planned==='false') removeFromPlan(taskId,day,db,actor);else addToPlan(taskId,day,undefined,db,actor);
+      if (!intent.queued) removeFromPlan(taskId,day,db,actor);else addToPlan(taskId,day,undefined,db,actor);
       return {success:true,plannedTaskId:taskId};
     }
-    case 'section': {const actor=profile();addToPlan(number('id'),date(),text('section') as 'focus'|'also',db,actor);break;}
     case 'remove': {const actor=profile();removeFromPlan(number('id'),date(),db,actor);break;}
-    case 'reorder': {const actor=profile();reorderPlan(number('id'),text('direction') as 'up'|'down',date(),db,actor);break;}
-    case 'moveNow': {const actor=profile();movePlan(number('id'),text('section') as 'focus'|'also',number('position'),date(),db,actor);break;}
+    case 'section':
+    case 'reorder':
+    case 'moveNow':
+    case 'moveProject':
     case 'moveBacklog': {
-      const actor=profile(),day=date(true);
-      moveBacklog(id('taskId','Choose valid tasks to reorder.'),id('anchorId','Choose valid tasks to reorder.'),text('edge') as 'before'|'after',text('group') as 'queued'|'unqueued',day,db,actor);break;
+      const taskId=id(intent.idField,'Choose valid tasks to reorder.');
+      const owner=operation==='moveProject'?project():profile();
+      const edge=text('edge') as 'before'|'after';
+      db.transaction(()=>{
+        const version=Number(db.prepare(operation==='moveProject'
+          ? `SELECT ${projectMoves} FROM task_projects t WHERE project_id=? AND task_id=?`
+          : `SELECT ${placementMoves} FROM task_placements t WHERE profile_id=? AND task_id=?`)
+          .pluck().get(owner,taskId) ?? 0);
+        checkMove(intent.moveVersion, version);
+        if (operation==='moveBacklog'||operation==='moveProject') {
+          const anchorId=id('anchorId','Choose valid tasks to reorder.');
+          if(operation==='moveProject')moveProjectTask(owner,taskId,anchorId,edge,db);
+          else moveBacklog(taskId,anchorId,edge,text('group') as 'queued'|'unqueued',date(true),db,owner);
+        } else if (operation==='reorder') {
+          reorderPlan(taskId,text('direction') as 'up'|'down',date(),db,owner);
+        } else {
+          const target=operation==='section' ? Number.MAX_SAFE_INTEGER :
+            has('anchorId') ? {anchorId:id('anchorId'),edge} : number('position');
+          movePlan(taskId,text('section') as 'focus'|'also',target,date(),db,owner);
+        }
+      }).immediate();
+      break;
     }
-    case 'moveProject': moveProjectTask(project(),number('taskId'),number('anchorId'),text('edge') as 'before'|'after',db);break;
     default: {const unreachable:never=operation;throw new Error(`Unknown task operation: ${unreachable}`);}
   }
   return {success:true};

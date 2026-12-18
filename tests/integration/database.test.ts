@@ -23,7 +23,9 @@ describe('planning invariants',()=>{
     addToPlan(ids[0],'2026-08-05','also',sqlite,second);addToPlan(ids[3],'2026-08-05','focus',sqlite,second);
     expect(getNow('2026-08-05',sqlite).map(t=>t.id)).toEqual(ids.slice(0,3));
     expect(getNow('2026-08-05',sqlite,second).map(t=>[t.id,t.section])).toEqual([[ids[3],'focus'],[ids[0],'also']]);
-    expect(()=>addToPlan(ids[3],'2026-08-05','focus',sqlite)).toThrow(/three/);
+    expect(()=>addToPlan(ids[3],'2026-08-05','focus',sqlite)).toThrow(/queue/i);
+    const extra=createTask({title:'Fourth priority'},sqlite);
+    expect(()=>addToPlan(extra,'2026-08-05','focus',sqlite)).toThrow(/three/);
     setTaskState(ids[0],'completed',sqlite);
     expect(getNow('2026-08-05',sqlite).map(t=>t.id)).toEqual(ids.slice(1,3));
     expect(getNow('2026-08-05',sqlite,second).map(t=>t.id)).toEqual([ids[3]]);
@@ -48,7 +50,7 @@ describe('planning invariants',()=>{
   });
 
   test('hard deletion removes every task relationship while preserving audit history',()=>{
-    const {sqlite}=fresh();const profile=createProfile('Second',sqlite),project=createProject('Delete test',sqlite),message=recordMessage('Delete accepted result',sqlite),proposal=recordProposal(message,{title:'Delete me',details:'source remains'}, {},sqlite),task=acceptProposal(proposal,sqlite),prerequisite=createTask({title:'Prerequisite'},sqlite),dependent=createTask({title:'Dependent'},sqlite);updateTask(task,{projectIds:[project]},sqlite);addToPlan(task,'2026-08-05','also',sqlite);addToPlan(task,'2026-08-05','focus',sqlite,profile);addDependency(task,prerequisite,sqlite);addDependency(dependent,task,sqlite);
+    const {sqlite}=fresh();const profile=createProfile('Second',sqlite),project=createProject('Delete test',sqlite),message=recordMessage('Delete accepted result',sqlite),proposal=recordProposal(message,{title:'Delete me',details:'source remains'}, {},sqlite),task=acceptProposal(proposal,sqlite),prerequisite=createTask({title:'Prerequisite'},sqlite),dependent=createTask({title:'Dependent'},sqlite);updateTask(task,{projectIds:[project]},sqlite);scheduleTask(task,'2026-08-05',null,sqlite);addToPlan(task,'2026-08-05','also',sqlite);addToPlan(task,'2026-08-05','focus',sqlite,profile);addDependency(task,prerequisite,sqlite);addDependency(dependent,task,sqlite);
     deleteTask(task,sqlite);
     expect(getTask(task,sqlite)).toBeUndefined();expect(getNow('2026-08-05',sqlite)).toEqual([]);expect(getNow('2026-08-05',sqlite,profile)).toEqual([]);expect(listProjects(sqlite).find((item)=>item.id===project)?.open_count).toBe(0);expect(sqlite.prepare(`SELECT count(*) n FROM dependencies WHERE task_id=? OR prerequisite_task_id=?`).get(task,task)).toEqual({n:0});expect(sqlite.prepare(`SELECT result_type,result_id FROM ai_proposals WHERE id=?`).get(proposal)).toEqual({result_type:'task',result_id:task});expect(sqlite.prepare(`SELECT count(*) n FROM events WHERE entity_type='task' AND entity_id=? AND event_type='deleted'`).get(task)).toEqual({n:1});
   });

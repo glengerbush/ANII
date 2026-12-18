@@ -13,7 +13,10 @@ test('shared task operations preserve assignment, daily hides and completion att
   run('schedule',{taskId:String(task),assigneeId:String(other)});
   expect(getNow(undefined,db,1)).toEqual([]);
   expect(getNow(undefined,db,other).map(t=>t.id)).toEqual([task]);
-  run('plan',{taskId:String(task),planned:'true'});
+  expect(()=>run('plan',{taskId:String(task),planned:'true'})).toThrow(/queue/i);
+  expect(()=>run('section',{id:String(task),section:'focus'})).toThrow(/queue/i);
+  expect(getTask(task,db)?.assignee_id).toBe(other);
+  run('schedule',{taskId:String(task),assigneeId:'everyone'});
   expect(getTask(task,db)?.assignee_id).toBeNull();
   run('plan',{taskId:String(task),planned:'false'});
   expect(getNow(undefined,db,1)).toEqual([]);

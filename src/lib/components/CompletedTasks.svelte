@@ -13,7 +13,7 @@
       <span class="hide-label">Hide completed tasks</span>
     </summary>
     <div class="completed-list">
-      {#each tasks as task (task.id)}
+      {#each tasks as task (task.key)}
         <TaskCard {task} {profileId} {planDate} {allTasks} {projects} {profiles} meta={taskMeta[task.id]} planningControls={false} stateAction={`${stateAction}&showCompleted=1`} />
       {/each}
     </div>

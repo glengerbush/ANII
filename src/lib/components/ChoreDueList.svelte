@@ -1,16 +1,20 @@
 <script lang="ts">
-  import { deserialize } from '$app/forms';
+  import { planForms } from '$lib/plan-form';
+  import { submitChange } from '$lib/save-receipt';
   import { invalidateAll } from '$app/navigation';
   import { tick } from 'svelte';
+  import { getTaskSaves } from '$lib/task-save-context';
   import type { ChoreOccurrence } from '$lib/domain/chores';
   let {chores,profiles,profileId,date,completed=false,actionBase=''}:{chores:ChoreOccurrence[];profiles:{id:number;name:string}[];profileId:number;date:string;completed?:boolean;actionBase?:string}=$props();
+  const planForm=planForms();
   const uid=$props.id();
+  const taskSaves=getTaskSaves();
   let pending=$state<Record<number,boolean>>({}), errors=$state<Record<number,string>>({});
   function dueLabel(value:string){return value===date?'Today':`${value<date?'Overdue · ':''}${new Date(`${value}T12:00:00`).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'})}`;}
   async function mutate(event:SubmitEvent,chore:ChoreOccurrence,kind:'complete'|'assign'){
     event.preventDefault();if(pending[chore.id])return;
     const form=event.currentTarget as HTMLFormElement;
-    const body=new FormData(form);
+    const body=planForm(undefined,form);
     const row=form.closest<HTMLElement>('[data-chore-row]');
     const restoreFocus=Boolean(row?.contains(document.activeElement));
     const nextRow=row?.nextElementSibling,previousRow=row?.previousElementSibling;
@@ -21,22 +25,26 @@
     let saved=false;
     pending[chore.id]=true;errors[chore.id]='';
     try{
-      const response=await fetch(form.action,{method:'POST',body,headers:{'x-sveltekit-action':'true'}});
-      const result=deserialize(await response.text());
-      if(result.type!=='success'){errors[chore.id]=result.type==='failure'&&result.data&&'error' in result.data?String(result.data.error):'Could not update this chore. Try again.';return;}
-      saved=true;await invalidateAll();await tick();
-      if(restoreFocus&&!row?.isConnected&&(document.activeElement===document.body||!document.activeElement)){
-        const sibling=nextRow?.isConnected?nextRow:previousRow?.isConnected?previousRow:null;
-        const target=sibling?.querySelector<HTMLElement>('input[type="checkbox"]:enabled,select:enabled')??heading;
-        if(target){if(target===heading)target.tabIndex=-1;target.focus({preventScroll:true});}
-      }
-      if(anchor?.isConnected&&anchorTop!==undefined)window.scrollBy(0,anchor.getBoundingClientRect().top-anchorTop);else window.scrollTo(0,scrollY);
-    }catch{errors[chore.id]='Could not update this chore. Check your connection and try again.';}
+      // Preserve the occurrence revision seen at click, even if a pending
+      // Task save refreshes Now while another person undoes this Chore.
+      if(!await taskSaves.flush() || !form.isConnected)return;
+      const result=await submitChange(form.action,body,async()=>{
+        await invalidateAll();await tick();
+        if(restoreFocus&&!row?.isConnected&&(document.activeElement===document.body||!document.activeElement)){
+          const sibling=nextRow?.isConnected?nextRow:previousRow?.isConnected?previousRow:null;
+          const target=sibling?.querySelector<HTMLElement>('input[type="checkbox"]:enabled,select:enabled')??heading;
+          if(target){if(target===heading)target.tabIndex=-1;target.focus({preventScroll:true});}
+        }
+        if(anchor?.isConnected&&anchorTop!==undefined)window.scrollBy(0,anchor.getBoundingClientRect().top-anchorTop);else window.scrollTo(0,scrollY);
+      });
+      saved=result.saved;
+      errors[chore.id]=result.error;
+    }
     finally{pending[chore.id]=false;if(!saved){const select=form.querySelector('select');if(select)select.value=String(chore.assignee_id??'everyone');}}
   }
 </script>
 
-<div class="chore-due-list">
+<div class="chore-due-list" data-flush-task-saves>
   {#each chores as chore (chore.id)}
     <article class="chore-row" data-chore-row aria-busy={Boolean(pending[chore.id])}>
       <form class="completion-form" method="POST" action={`${actionBase}?/choreComplete`} onsubmit={(event)=>mutate(event,chore,'complete')}>

@@ -62,6 +62,8 @@ test('calendar filters include Everyone assignments, show start dates only, and 
     expect(view().tasks.map((t:any)=>t.id).sort()).toEqual([ids[0],ids[2]]);
     expect(view(String(other)).tasks.map((t:any)=>t.id).sort()).toEqual([ids[1],ids[2]]);
     expect(view('all').tasks.map((t:any)=>t.id).sort()).toEqual(ids);
+    database.sqlite.prepare('DELETE FROM profiles WHERE id=?').run(other);
+    expect(view(String(other))).toMatchObject({selectedProfile:String(owner)});
     for(const fields of [{startDate:'2026-02-30'},{assigneeId:'bad'},{profileId:String(other)}] as Record<string,string>[])await expect(submit(fields)).resolves.toMatchObject({status:400});
     await expect(submit({assigneeId:'everyone',startDate:'2026-10-21'})).resolves.toMatchObject({success:true});
     expect(getTask(ids[0])).toMatchObject({start_date:'2026-10-21',assignee_id:null});
@@ -101,4 +103,28 @@ test('calendar ranges handle leap months and year boundaries without shifting da
   expect(calendarRange('2024-02-29','month').days).toContain('2024-02-29');
   expect(calendarRange('2026-01-01','week')).toMatchObject({rangeStart:'2025-12-29',rangeEnd:'2026-01-04'});
   expect(shiftDate('2026-03-08',1)).toBe('2026-03-09');
+});
+
+test.each(['week','month'] as const)('%s calendar keeps both date limits schedulable',view=>{
+  const early=calendarRange('1000-01-01',view);
+  expect(early.previous).toBeNull();
+  expect(early.rangeStart).toBe('1000-01-01');
+  expect(early.leadingDays).toBe(2); // Wednesday
+  expect(early.days[0]).toBe(early.rangeStart);
+  expect((early.leadingDays+early.days.length)%7).toBe(0);
+  const late=calendarRange('9999-12-31',view);
+  expect(late.next).toBeNull();
+  expect(late.rangeEnd).toBe('9999-12-31');
+  expect(late.days.at(-1)).toBe(late.rangeEnd);
+  expect(late.days.length%7).toBe(5); // Friday
+  for(const range of [early,late]){
+    for(const day of range.days)expect(day).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(range.days).toContain(range.rangeStart);
+    expect(range.days).toContain(range.rangeEnd);
+  }
+});
+
+test('adjacent weeks can navigate to a partial first or last week',()=>{
+  expect(calendarRange('1000-01-06','week').previous).toBe('1000-01-01');
+  expect(calendarRange('9999-12-26','week').next).toBe('9999-12-31');
 });

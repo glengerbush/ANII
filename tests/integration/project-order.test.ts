@@ -1,3 +1,4 @@
+import {device, fresh} from './offline-device';
 import {expect,test} from 'vitest';
 import {mkdtempSync,readdirSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -67,4 +68,32 @@ test('project move endpoint shares the order across profiles and scopes moves to
   for(const id of [p,other])database.sqlite.prepare('DELETE FROM projects WHERE id=?').run(id);
   database.sqlite.prepare('DELETE FROM profiles WHERE id=?').run(profile);
  }
+});
+
+test('restored ties give the same Project order, next Task and reopened slot across sync',()=>{
+  const db=fresh(), id=createProject('Ties',db);
+  const [a,b,c]=['A','B','C'].map(title=>createTask({title,projectIds:[id]},db));
+  const snapshot=exportData(db) as any;
+  for(const row of snapshot.tables.task_projects)row.position=0;
+  importData(snapshot,db);
+  const d=device(db);
+  function local(order:number[], next:string){
+    const view=d.view('project',{id});
+    expect(ids(view.tasks.filter((t: {state:string})=>t.state==='open'))).toEqual(order);
+    expect(view.project.next_task).toBe(next);
+  }
+  function check(order:number[],next:string){
+    local(order,next);
+    d.sync();
+    d.expectClean();
+    local(order,next);
+    expect(ids(getProjectTasks(id,db).filter(t=>t.state==='open'))).toEqual(order);
+    expect(getProject(id,db)?.next_task).toBe(next);
+  }
+  check([c,b,a],'C');
+  d.save('backlog','state',{id:b,state:'completed'});
+  d.save('project','move',{taskId:a,anchorId:c,edge:'before'},{id});
+  check([a,c],'A');
+  d.save('backlog','state',{id:b,state:'open'});
+  check([a,b,c],'A');
 });

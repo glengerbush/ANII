@@ -1,16 +1,24 @@
 <script lang="ts">
+  import { composingText } from '$lib/keyboard';
+  import { projectMembershipBlock } from '$lib/domain/rules';
+  import { ScheduleEditor } from '$lib/schedule-editor.svelte';
+  import { planForms } from '$lib/plan-form';
+  import { page } from '$app/state';
+  import { submitChange } from '$lib/save-receipt';
   import { deserialize } from '$app/forms';
   import { captureTaskPosition, refreshTask } from '$lib/task-scroll';
   import QueueOwner from './QueueOwner.svelte';
   import { tick, onMount, onDestroy } from 'svelte';
-  import { TaskAutosave, taskDraft, taskDraftKey, draftFields, type SaveState, type TaskDraft } from '$lib/task-autosave';
+  import { maxHours, maxLeadDays } from '$lib/domain/task-edit';
+  import { TaskSaveGroup, TaskAutosave, TaskSaveRejected, taskDraft, taskDraftKey, draftKeys, draftFields, type SaveState, type TaskDraft, type TaskAutosaveOptions } from '$lib/task-autosave';
   import { getTaskSaves } from '$lib/task-save-context';
   import { projectTone, taskStatus } from '$lib/presentation/task';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import DependencyEditor from './DependencyEditor.svelte';
+  const planForm = planForms();
 
   type Mode='focus'|'queue'|'list';
-  type DragControls={instructionsId?:string;active:boolean;disabled:boolean;onpointerdown:(event:PointerEvent)=>void;onpointermove:(event:PointerEvent)=>void;onpointerup:(event:PointerEvent)=>void;onpointercancel:()=>void;onkeydown:(event:KeyboardEvent)=>void};
+  import type { DragControls } from '$lib/task-drag.svelte';
   let {task,profileId,allTasks=[],projects=[],profiles=[],meta={prerequisites:[],dependents:[],history:[]},planningControls=true,nowAction,inNow=false,stateAction='?/state',drag,mode='list',focusRole,onWorkNow,workBusy=false,date,planDate,actionQuery=''}:{task:any;profileId?:number;allTasks?:any[];projects?:any[];profiles?:{id:number;name:string}[];meta?:any;planningControls?:boolean;nowAction?:string;inNow?:boolean;stateAction?:string;drag?:DragControls;mode?:Mode;focusRole?:'now'|'deck';onWorkNow?:()=>void;workBusy?:boolean;date?:string;planDate?:string;actionQuery?:string}=$props();
   function taskAction(name:string){return `?/${name}${actionQuery?`&${actionQuery}`:''}`;}
   let actionBusy=$state(false);
@@ -22,12 +30,17 @@
     event.preventDefault();if(actionBusy)return;
     actionBusy=true;actionError='';
     try{
-      if(!await taskSaves.flush())return;
-      const response=await fetch(form.action,{method:'POST',body:new FormData(form),headers:{'x-sveltekit-action':'true'}});
-      const result=deserialize(await response.text());
-      form.closest('dialog')?.close();
-      if(result.type!=='success'){actionError=result.type==='failure'?String(result.data?.error??'Could not update task.'):'Could not update task. Try again.';return;}
-      await refreshTask(task.id);
+      // A flush can refresh the Task, including the checkbox's next action.
+      const body=planForm(task.key,form);
+      const dialog=form.closest('dialog');
+      if(!await taskSaves.flush()){dialog?.close();return;}
+      if(!form.isConnected)return;
+      const result=await submitChange(form.action,body,()=>{
+        dialog?.close();
+        return refreshTask(task.id);
+      });
+      if(!result.saved)dialog?.close();
+      actionError=result.error;
     }catch{actionError='Could not confirm this change. Check your connection and try again.';}
     finally{actionBusy=false;}
   }
@@ -38,67 +51,100 @@
     event.preventDefault();if(planBusy)return;
     const form=event.currentTarget as HTMLFormElement;const removing=inNow;planBusy=true;planError='';planFeedback=removing?'Unqueuing…':'Queuing up…';
     try{
+      const body=planForm(task.key,form);
       if(!await taskSaves.flush()){planError='Save your task edits before changing the queue.';planFeedback='';return;}
-      const response=await fetch(form.action,{method:'POST',body:new FormData(form),headers:{'x-sveltekit-action':'true'}});
-      const result=deserialize(await response.text());
-      if(result.type!=='success'){planError=result.type==='failure'?String(result.data?.error):'Could not update the queue. Try again.';planFeedback='';return;}
-      await refreshTask(task.id);planFeedback=`${task.title} ${removing?'unqueued':'queued up'}.`;
+      if(!form.isConnected)return;
+      const result=await submitChange(form.action,body,()=>refreshTask(task.id));
+      planError=result.error;
+      planFeedback=result.saved?`${task.title} ${removing?'unqueued':'queued up'}.`:'';
     }catch{planError='Could not confirm this queue change. Refresh and try again.';planFeedback='';}
     finally{planBusy=false;}
   }
-  let scheduleBusy=$state(false);
-  let scheduleError=$state('');
-  async function saveSchedule(event:SubmitEvent|Event){
-    event.preventDefault();if(scheduleBusy)return;
-    scheduleBusy=true;scheduleError='';
+  const schedulePlan=$derived(page.data.planId);
+  const scheduleTask=$derived(task.key);
+  const scheduling=$derived(new ScheduleEditor(schedulePlan,scheduleTask,()=>task,()=>page.data.activeProfile));
+  const schedule=$derived(scheduling.draft);
+  // Only the Schedule's own save may bypass its navigation guard. Other
+  // actions must still protect an in-flight draft if storage failed.
+  const scheduleGuard={
+    get pending(){return scheduling.blocksNavigation;},
+    flush:async()=>scheduling.canLeave(),
+  };
+  function saveSchedule(event:Event){
+    event.preventDefault();
     const form=event.currentTarget instanceof HTMLFormElement?event.currentTarget:(event.currentTarget as HTMLSelectElement).form!;
-    const body=new FormData(form);
-    try{
-      if(!await taskSaves.flush()){scheduleError='Save your task edits before changing assignment.';return;}
-      const response=await fetch(form.action,{method:'POST',body,headers:{'x-sveltekit-action':'true'}});
-      const result=deserialize(await response.text());
-      if(result.type!=='success'){scheduleError=result.type==='failure'?String(result.data?.error):'Could not save schedule.';return;}
-      await refreshTask(task.id);
-    }catch{scheduleError='Could not save schedule. Try again.';}finally{scheduleBusy=false;}
+    const remove=event instanceof SubmitEvent ? event.submitter?.getAttribute('name')==='remove'
+      : schedule?.assignee==='none' && !!task.start_date;
+    return scheduling.save(form.action,remove,()=>taskSaves.flush(scheduleGuard),()=>refreshTask(task.id));
   }
   let open=$state(false);
   let card:HTMLElement;
   let closing=false;
   let editFormId=$derived(`task-edit-${mode}-${task.id}`);
   const taskSaves=getTaskSaves();
-  let draft=$state.raw<TaskDraft|null>(null);
   let saveState=$state.raw<SaveState|null>(null);
+  const draft=$derived(saveState?.draft);
   let editForm=$state<HTMLFormElement>();
   let editor:TaskAutosave|undefined;
+  let edits:TaskSaveGroup;
+  const trackRelationship=(receipt:Promise<boolean>)=>edits.track(receipt);
   let unregister:(()=>void)|undefined;
-  let composing=false;
+  let composing=$state(false);
   function draftStorage(){try{return window.localStorage;}catch{return undefined;}}
-  function startEditor(){
-    const id=task.id;
+  const contentKey=$derived(taskDraftKey(page.data.planId,task.key,page.data.activeProfile.key));
+  const contentLocked=$derived(saveState?.key!==contentKey);
+  let writerName=$state('');
+  function contentOptions():TaskAutosaveOptions{
+    const {key:actor,id:actorId,name}=page.data.activeProfile;
+    const origin=page.data.planId;
+    const taskKey=task.key;
     const action=new URL(taskAction('edit'),window.location.href).href;
-    editor=new TaskAutosave({initial:taskDraft(task),key:taskDraftKey(id),storage:draftStorage(),
-      changed:(state)=>{draft=state.draft;saveState=state;},
-      save:async(snapshot)=>{
-        const body=new FormData();body.set('id',String(id));
+    return {initial:taskDraft(task),key:contentKey,storage:draftStorage(),
+      changed:(state)=>{writerName=name;saveState=state;},
+      save:async(snapshot,original)=>{
+        if(page.data.planId!==origin || task.key!==taskKey || page.data.activeProfile.key!==actor)
+          throw new TaskSaveRejected(`Profile or task changed. Return to ${name} to save this draft.`);
+        const body=planForm(taskKey);body.set('id',String(task.id));
+        body.set('profileId',String(actorId));body.set('actorKey',actor);
+        body.set('editBase',JSON.stringify(original));
         for(const field of draftFields)body.set(field,snapshot[field]);
         let result;
         try{
           const response=await fetch(action,{method:'POST',body,headers:{'x-sveltekit-action':'true'}});
           result=deserialize(await response.text());
         }catch{throw new Error('Could not save. Your edits are kept; retry.');}
-        if(result.type!=='success')throw new Error(result.type==='failure'?String(result.data?.error??'Could not save. Retry.'):'Could not save. Your edits are kept; retry.');
+        if(result.type==='failure')throw new TaskSaveRejected(String(result.data?.error??'Could not save. Retry.'));
+        if(result.type!=='success')throw new Error('Could not save. Your edits are kept; retry.');
         // The draft is independent of refreshed server props, including edits typed in flight.
         await refreshTask(task.id).catch(()=>{});
-      }});
-    unregister=taskSaves.register({get pending(){return editor?.pending??false;},flush:flushTask});
+      }};
+  }
+  // Hand off the writer before the first keystroke. The Schedule has its own owner.
+  $effect.pre(()=>{
+    if(open && contentLocked && !saveState?.pending && !composing && editor)
+      editor=editor.handoff(contentOptions());
+  });
+  function startEditor(){
+    editor=new TaskAutosave(contentOptions());
+    const stopWatching=scheduling.watchReceipts();
+    edits=new TaskSaveGroup();
+    edits.register({
+      get pending(){return !!editor?.pending;},
+      flush:flushTask,
+    });
+    const stopSaving=taskSaves.register(scheduleGuard,edits);
+    unregister=()=>{stopWatching();stopSaving();};
+    scheduling.open();
     open=true;
   }
   onMount(()=>{
     // Reopen recovered work so an interrupted save is visible, never silently overwritten.
-    try{if(draftStorage()?.getItem(taskDraftKey(task.id)))startEditor();}catch{/* Storage may be disabled. */}
+    if(task.state==='open' && scheduling.needsRecovery){startEditor();return;}
+    try{const storage=draftStorage();if(storage&&draftKeys(storage,contentKey,taskDraft(task)).length)startEditor();}catch{/* Storage may be disabled. */}
   });
   onDestroy(()=>{unregister?.();editor?.dispose();});
   function captureDraft(event:Event){
+    if(contentLocked)return;
     const current=event.currentTarget;
     const form=current instanceof HTMLFormElement?current:(current as HTMLInputElement|HTMLTextAreaElement).form;
     if(!form)return;
@@ -110,15 +156,32 @@
     editor?.update(next,immediate&&!composing,invalid?.validationMessage??'');
     if(composing)editor?.pause();
   }
+  let discarding=$state(false);
+  async function discardTaskEdits(){
+    if(!editor || discarding || composing || contentLocked || saveState?.saving)return;
+    const previous=saveState;
+    discarding=true;
+    actionError='';
+    try{
+      await refreshTask(task.id);
+      // More typing during the refresh must win over an older discard.
+      if(previous===saveState && !contentLocked)editor?.discard(taskDraft(task));
+    }catch{
+      actionError='Could not refresh this task. Your edits are still here.';
+    }finally{discarding=false;}
+  }
+  function leaveTaskField(event:FocusEvent){
+    if(!composing && !(event.relatedTarget instanceof HTMLElement && event.relatedTarget.hasAttribute('data-discard-task')))void flushTask();
+  }
   async function flushTask(){
-    if(composing)return false;
+    if(composing||contentLocked)return false;
     const saved=await editor?.flush()??true;
     if(!saved){await tick();editForm?.reportValidity();Array.from(editForm?.elements??[]).find((field):field is HTMLInputElement|HTMLTextAreaElement=>(field instanceof HTMLInputElement||field instanceof HTMLTextAreaElement)&&!field.validity.valid)?.focus();}
     return saved;
   }
   function saveTask(event:SubmitEvent){event.preventDefault();void flushTask();}
   function editKeydown(event:KeyboardEvent){
-    if(event.key!=='Enter'||event.isComposing||composing)return;
+    if(event.key!=='Enter'||composingText(event)||composing)return;
     const field=event.target;
     if(!(field instanceof HTMLInputElement||field instanceof HTMLTextAreaElement||field instanceof HTMLSelectElement))return;
     event.preventDefault();
@@ -136,17 +199,17 @@
   let assignedProjects=$derived(projectOptions.filter((project:any)=>selectedProjectIds.includes(project.id)));
   let visibleProjects=$derived(open?assignedProjects:assignedProjects.slice(0,2));
   let hiddenProjects=$derived(assignedProjects.slice(2));
-  let availableProjects=$derived(projectOptions.filter((project:any)=>!selectedProjectIds.includes(project.id)));
+  let availableProjects=$derived(projectOptions.filter((project:any)=>!projectMembershipBlock(project.state)&&!selectedProjectIds.includes(project.id)));
   let matchingProjects=$derived.by(()=>{const query=projectQuery.trim().toLocaleLowerCase();return query?availableProjects.filter((project:any)=>project.name.toLocaleLowerCase().includes(query)):availableProjects;});
   let status=$derived(taskStatus(task,date));
   let activeOptionId=$derived(projectMenuOpen?`project-option-${task.id}-${projectActiveIndex}`:undefined);
   function complete(event:Event){const input=event.currentTarget as HTMLInputElement;input.checked=task.state==='completed';input.form?.requestSubmit();}
   function focusProjectInput(){document.getElementById(`project-picker-${task.id}`)?.focus();}
   async function closeEditor(){
-    if(!open||closing)return;
+    if(!open||closing||!scheduling.canLeave(true))return;
     closing=true;
     try{
-      if(!await flushTask())return;
+      if(!await edits.flush()||!scheduling.canLeave(true))return;
       const restore=captureTaskPosition(task.id);
       open=false;unregister?.();unregister=undefined;editor?.dispose();editor=undefined;
       projectMenuOpen=false;
@@ -157,21 +220,53 @@
   async function toggleOpen(){
     if(!open){startEditor();await tick();document.getElementById(`${editFormId}-title`)?.focus();return;}
     await closeEditor();
-    if(!open){await tick();card.querySelector<HTMLButtonElement>('button.task-title')?.focus({preventScroll:true});}
+    // Unlinking from the current Project can remove this card on refresh.
+    if(!open){await tick();card?.querySelector<HTMLButtonElement>('button.task-title')?.focus({preventScroll:true});}
   }
   function outsideClick(event:MouseEvent){
     if(open&&!event.composedPath().includes(card))void closeEditor();
   }
-  async function postProject(action:string,data:FormData){
-    projectBusy=true;projectError='';
-    try{const response=await fetch(action,{method:'POST',body:data,headers:{'x-sveltekit-action':'true'}});const result=deserialize(await response.text());if(result.type!=='success'){projectError=result.type==='failure'&&result.data&&'error' in result.data?String(result.data.error):'Could not update projects. Your task is unchanged; check your connection and try again.';return null;}return result.data;}
-    catch{projectError='Could not update projects. Your task is unchanged; check your connection and try again.';return null;}
-    finally{projectBusy=false;}
+  function postProject(action:string,data:FormData,apply:(receipt?:Record<string,unknown>)=>void){
+    if(projectBusy)return;
+    projectBusy=true;
+    projectError='';
+    void trackRelationship(submitChange(taskAction(action),data,receipt=>{
+      tagsDirty=true;
+      apply(receipt);
+    }).then(result=>{
+      projectError=result.error;
+      return result.saved&&!result.error;
+    }).finally(()=>{
+      projectBusy=false;
+      if(action!=='removeProject'&&!projectError&&!closing)void tick().then(focusProjectInput);
+    }));
   }
-  async function addProject(project:any){const data=new FormData();data.set('taskId',String(task.id));data.set('projectId',String(project.id));if(!await postProject(taskAction('addProject'),data))return;selectedProjectIds=[...selectedProjectIds,project.id];tagsDirty=true;projectQuery='';projectActiveIndex=0;projectMenuOpen=true;await tick();focusProjectInput();}
-  async function removeProject(project:any){const data=new FormData();data.set('taskId',String(task.id));data.set('projectId',String(project.id));if(!await postProject(taskAction('removeProject'),data))return;selectedProjectIds=selectedProjectIds.filter((id)=>id!==project.id);tagsDirty=true;}
-  async function createProject(){const name=projectQuery.trim();if(!name){projectError='Type a project name first.';projectMenuOpen=true;await tick();focusProjectInput();return;}const data=new FormData();data.set('taskId',String(task.id));data.set('projectName',name);const result=await postProject(taskAction('createProjectTag'),data) as {project?:any}|null;if(!result?.project)return;projectOptions=[...projectOptions,result.project];selectedProjectIds=[...selectedProjectIds,result.project.id];tagsDirty=true;projectQuery='';projectActiveIndex=0;projectMenuOpen=true;await tick();focusProjectInput();}
+  function linkProject(project:{id:number}){
+    // Content autosave may have refreshed both lists before this receipt.
+    if(!selectedProjectIds.includes(project.id))selectedProjectIds=[...selectedProjectIds,project.id];
+    projectQuery='';projectActiveIndex=0;projectMenuOpen=!closing;
+  }
+  function addProject(project:any){
+    const data=planForm(task.key);data.set('taskId',String(task.id));data.set('projectId',String(project.id));
+    postProject('addProject',data,()=>linkProject(project));
+  }
+  function removeProject(project:any){
+    const data=planForm(task.key);data.set('taskId',String(task.id));data.set('projectId',String(project.id));
+    postProject('removeProject',data,()=>{selectedProjectIds=selectedProjectIds.filter((id)=>id!==project.id);});
+  }
+  async function createProject(){
+    const name=projectQuery.trim();
+    if(!name){projectError='Type a project name first.';projectMenuOpen=true;await tick();focusProjectInput();return;}
+    const data=planForm(task.key);data.set('taskId',String(task.id));data.set('projectName',name);
+    postProject('createProjectTag',data,result=>{
+      const project=result?.project as {id:number;name:string}|undefined;
+      if(!project||!Number.isSafeInteger(project.id)||typeof project.name!=='string')throw Error('Missing Project');
+      if(!projectOptions.some(item=>item.id===project.id))projectOptions=[...projectOptions,project];
+      linkProject(project);
+    });
+  }
   function projectKeydown(event:KeyboardEvent){
+    if(composingText(event))return;
     const optionCount=matchingProjects.length+1;
     if(event.key==='Escape'){event.preventDefault();projectMenuOpen=false;return;}
     if(event.key==='ArrowDown'||event.key==='ArrowUp'){event.preventDefault();projectMenuOpen=true;projectActiveIndex=(projectActiveIndex+(event.key==='ArrowDown'?1:-1)+optionCount)%optionCount;return;}
@@ -184,26 +279,27 @@
 
 <svelte:window onclickcapture={outsideClick} />
 
-<article bind:this={card} data-task-id={task.id} onsubmit={submitTaskAction} aria-busy={actionBusy} class:task-card-expanded={open} class:task-card-now={focusRole==='now'} class={`task-card task-card-${mode}`}>
+<article bind:this={card} data-task-id={task.id} data-flush-task-saves onsubmit={submitTaskAction} aria-busy={actionBusy} class:task-card-expanded={open} class:task-card-now={focusRole==='now'} class={`task-card task-card-${mode}`}>
   {#if focusRole==='now'}<div class="focus-role">Now</div>{/if}
   <div class="task-row" class:task-row-has-now={Boolean(nowAction)} class:task-row-has-drag={Boolean(drag)}>
     {#if drag||mode==='queue'}<div class="task-leading">
-    {#if drag}<button type="button" class="drag-handle" class:active={drag.active} disabled={drag.disabled} data-drag-handle={task.id} aria-label={`Drag ${task.title}`} aria-pressed={drag.active} aria-describedby={drag.instructionsId??'drag-instructions'} onpointerdown={drag.onpointerdown} onpointermove={drag.onpointermove} onpointerup={drag.onpointerup} onpointercancel={drag.onpointercancel} onkeydown={drag.onkeydown}><span aria-hidden="true">⠿</span></button>{/if}
-      {#if mode==='queue'&&planningControls}<form method="POST" action="?/section"><input type="hidden" name="profileId" value={profileId}>{#if planDate}<input type="hidden" name="planDate" value={planDate}>{/if}<input type="hidden" name="id" value={task.id}><input type="hidden" name="section" value="focus"><button class="secondary compact-action" disabled={actionBusy||task.section==='focus'}>Focus</button></form>{/if}
+    {#if drag}<button type="button" class="drag-handle" class:active={drag.active} disabled={drag.disabled} data-drag-handle={task.id} aria-label={`Drag ${task.title}`} aria-pressed={drag.active} aria-describedby={drag.instructionsId} onpointerdown={drag.onpointerdown} onpointermove={drag.onpointermove} onpointerup={drag.onpointerup} onpointercancel={drag.onpointercancel} onblur={drag.onblur} onkeydown={drag.onkeydown}><span aria-hidden="true">⠿</span></button>{/if}
+      {#if mode==='queue'&&planningControls}<form method="POST" action="?/section"><input type="hidden" name="profileId" value={profileId}>{#if planDate}<input type="hidden" name="planDate" value={planDate}>{/if}<input type="hidden" name="id" value={task.id}><input type="hidden" name="section" value="focus"><input type="hidden" name="moveVersion" value={task.moveVersion??0}><button class="secondary compact-action" disabled={actionBusy||task.section==='focus'}>Focus</button></form>{/if}
     </div>{/if}
     {#if nowAction}<div class="now-add-control">
       {#if task.otherQueueOwner}<QueueOwner name={task.otherQueueOwner} />
       {:else}<form method="POST" action={nowAction} onsubmit={toggleNow}><input type="hidden" name="profileId" value={profileId}>{#if planDate}<input type="hidden" name="planDate" value={planDate}>{/if}<input type="hidden" name="taskId" value={task.id}><input type="hidden" name="planned" value={inNow?'false':'true'}><button class="secondary compact-action now-toggle" disabled={planBusy||drag?.disabled} aria-label={inNow?`Unqueue ${task.title}`:`Queue up ${task.title}`} aria-pressed={inNow} aria-busy={planBusy} title={inNow?'Unqueue':'Queue up'}>{planBusy?(inNow?'Unqueuing…':'Queuing…'):inNow?'Queued up':'Queue up'}</button></form><span class="sr-only" role="status">{planFeedback}</span>{/if}
     </div>{/if}
-    <form method="POST" action={stateAction} class="completion-form">{#if profileId}<input type="hidden" name="profileId" value={profileId}>{/if}{#if planDate}<input type="hidden" name="planDate" value={planDate}>{/if}<input type="hidden" name="id" value={task.id}><input type="hidden" name="state" value={task.state==='completed'?'open':'completed'}><label class="completion-hitbox" title={task.state==='completed'?`Mark ${task.title} incomplete`:`Complete ${task.title}`}><input class="completion-checkbox" type="checkbox" disabled={actionBusy} checked={task.state==='completed'} aria-label={task.state==='completed'?`Mark ${task.title} incomplete`:`Complete ${task.title}`} onchange={complete}></label></form>
+    <form method="POST" action={stateAction} class="completion-form">{#if profileId}<input type="hidden" name="profileId" value={profileId}>{/if}{#if planDate}<input type="hidden" name="planDate" value={planDate}>{/if}<input type="hidden" name="id" value={task.id}><input type="hidden" name="stateVersion" value={task.stateVersion??0}><input type="hidden" name="state" value={task.state==='completed'?'open':'completed'}><label class="completion-hitbox" title={task.state==='completed'?`Mark ${task.title} incomplete`:`Complete ${task.title}`}><input class="completion-checkbox" type="checkbox" disabled={actionBusy} checked={task.state==='completed'} aria-label={task.state==='completed'?`Mark ${task.title} incomplete`:`Complete ${task.title}`} onchange={complete}></label></form>
     {#if open&&draft}
       <div class="task-title title-editor">
-        <textarea rows="1" id={`${editFormId}-title`} form={editFormId} name="title" aria-label="Title" value={draft.title} required oninput={captureDraft} onkeydown={editKeydown} onblur={()=>{if(!composing)void flushTask();}} oncompositionstart={()=>{composing=true;editor?.pause();}} oncompositionend={(event)=>{composing=false;captureDraft(event);}}></textarea>
+        <textarea rows="1" id={`${editFormId}-title`} form={editFormId} name="title" disabled={contentLocked} aria-label="Title" value={draft.title} required oninput={captureDraft} onkeydown={editKeydown} onblur={leaveTaskField} oncompositionstart={()=>{composing=true;editor?.pause();}} oncompositionend={(event)=>{composing=false;captureDraft(event);}}></textarea>
         <button type="button" class="icon title-collapse" aria-label={`Close ${task.title}`} aria-expanded="true" onclick={toggleOpen} title="Close details">⌃</button>
       </div>
     {:else}<button class="task-title" aria-label={`Edit ${task.title}`} aria-expanded={open} onclick={toggleOpen}>{task.title}</button>{/if}
     {#if focusRole==='now'&&!open&&task.details}<p class="focus-notes">{task.details}</p>{/if}
     <div class="indicators">
+      {#if task.pending}<span class="pill">Pending</span>{/if}
       {#each visibleProjects as project (project.id)}<span class={`pill project-pill tone-${projectTone(project.id)}`}>{project.name}</span>{/each}
       {#if !open&&hiddenProjects.length}<span class="pill project-overflow" aria-label={`${hiddenProjects.length} more projects: ${hiddenProjects.map((project:any)=>project.name).join(', ')}`} title={hiddenProjects.map((project:any)=>project.name).join(', ')}>+{hiddenProjects.length}</span>{/if}
       <span class={`status-chip status-${status.key}`}>{status.label}</span>
@@ -217,18 +313,45 @@
   {#if actionError}<p class="plan-error danger" role="alert">{actionError}</p>{/if}
   {#if planError}<p class="plan-error danger" role="alert">{planError}</p>{/if}
   {#if open&&draft}<div class="task-details">
-    <form bind:this={editForm} id={editFormId} data-task-autosave method="POST" action={taskAction('edit')} class="stack" onsubmit={saveTask} oninput={captureDraft} onchange={(event)=>{if(event.target instanceof HTMLSelectElement||(event.target instanceof HTMLInputElement&&event.target.type==='date'))captureDraft(event);}} onfocusout={()=>{if(!composing)void flushTask();}} oncompositionstart={()=>{composing=true;editor?.pause();}} oncompositionend={(event)=>{composing=false;captureDraft(event);}}><input type="hidden" name="id" value={task.id}><div class="task-save"><span class={saveState?.error?'danger':'muted'} role="status">{saveState?.saving?'Saving…':saveState?.error?'Not saved':saveState?.recovered?'Recovered unsaved edits':saveState?.dirty?'Unsaved changes':'Saved'}</span>{#if saveState?.error}<p class="danger" role="alert">{saveState.error}</p>{/if}{#if saveState?.error||saveState?.recovered}<button type="submit" form={editFormId} class="secondary" disabled={saveState?.saving}>{saveState?.recovered?'Save recovered edits':'Retry'}</button>{/if}{#if saveState?.storageError&&saveState.dirty}<p class="danger" role="alert">Draft recovery is unavailable in this browser. Keep this page open until saved.</p>{/if}</div><label>Notes<textarea name="details" rows="3" value={draft.details}></textarea></label><div class="form-grid"><label>Duration<select name="duration" value={draft.duration} onkeydown={editKeydown}><option value="">None</option>{#each ['15m','30m','1h','2h+'] as duration (duration)}<option value={duration}>{duration}</option>{/each}</select></label><label>Due date<input type="date" name="dueAt" onkeydown={editKeydown} value={draft.dueAt}></label></div><div class="form-grid"><label>Remaining effort (hours)<input name="remainingHours" onkeydown={editKeydown} type="number" min="0" max="8760" step="any" value={draft.remainingHours} placeholder="Unknown"></label><label>Remaining lead time (days)<input name="leadTimeDays" onkeydown={editKeydown} type="number" min="0" max="3650" step="1" value={draft.leadTimeDays}></label></div><p class="muted">Effort is hands-on work left. Lead time is additional calendar time for waiting or delivery. Update both as work progresses; blank effort uses Duration as an estimate.</p></form>
+    <form bind:this={editForm} id={editFormId} data-task-autosave method="POST" action={taskAction('edit')} class="stack" onsubmit={saveTask} oninput={captureDraft} onchange={(event)=>{if(event.target instanceof HTMLSelectElement||(event.target instanceof HTMLInputElement&&event.target.type==='date'))captureDraft(event);}} onfocusout={leaveTaskField} oncompositionstart={()=>{composing=true;editor?.pause();}} oncompositionend={(event)=>{composing=false;captureDraft(event);}}><input type="hidden" name="id" value={task.id}><div class="task-save"><span class={saveState?.error?'danger':'muted'} role="status">{saveState?.saving?'Saving…':saveState?.error?'Not saved':saveState?.recovered?'Recovered unsaved edits':saveState?.dirty||scheduling.dirty?'Unsaved changes':'Saved'}</span>{#if saveState?.error}<p class="danger" role="alert">{saveState.error}</p>{/if}{#if saveState?.error||saveState?.recovered}<button type="submit" form={editFormId} class="secondary" disabled={contentLocked||saveState?.saving}>{saveState?.recovered?'Save recovered edits':'Retry'}</button>
+      <button type="button" class="secondary" data-discard-task disabled={contentLocked||discarding||saveState?.saving} onmousedown={event=>event.preventDefault()} onclick={discardTaskEdits}>Discard task edits</button>{/if}{#if saveState?.storageError&&saveState.dirty}<p class="danger" role="alert">Draft recovery is unavailable in this browser. Keep this page open until saved.</p>{/if}</div><label>Notes<textarea name="details" disabled={contentLocked} rows="3" value={draft.details}></textarea></label><div class="form-grid"><label>Duration<select name="duration" disabled={contentLocked} value={draft.duration} onkeydown={editKeydown}><option value="">None</option>{#each ['15m','30m','1h','2h+'] as duration (duration)}<option value={duration}>{duration}</option>{/each}</select></label><label>Due date<input type="date" name="dueAt" disabled={contentLocked} onkeydown={editKeydown} value={draft.dueAt}></label></div><div class="form-grid"><label>Remaining effort (hours)<input name="remainingHours" disabled={contentLocked} onkeydown={editKeydown} type="number" min="0" max={maxHours} step="any" value={draft.remainingHours} placeholder="Unknown"></label><label>Remaining lead time (days)<input name="leadTimeDays" disabled={contentLocked} onkeydown={editKeydown} type="number" min="0" max={maxLeadDays} step="1" value={draft.leadTimeDays}></label></div><p class="muted">Effort is hands-on work left. Lead time is additional calendar time for waiting or delivery. Update both as work progresses; blank effort uses Duration as an estimate.</p></form>
+    {#if contentLocked}
+      <p class="danger" role="alert">Switch back to {writerName} to continue editing this draft.</p>
+    {/if}
+    {#if contentLocked && saveState?.dirty && !saveState.saving && !saveState.storageError && !scheduling.unsafe}
+      <button type="button" class="secondary" onclick={()=>{unregister?.();editor?.dispose();editor=undefined;open=false;}}>Keep draft for original profile and close</button>
+    {/if}
     <section class="task-projects"><h3>Projects</h3><div class="project-multiselect" onfocusout={leaveProjectPicker}>{#if assignedProjects.length}<div class="tag-list">{#each assignedProjects as project (project.id)}<button type="button" class={`tag tone-${projectTone(project.id)}`} disabled={projectBusy} aria-label={`Remove ${project.name} from ${task.title}`} onclick={()=>removeProject(project)}><span class="tag-label">{project.name}</span><span aria-hidden="true">×</span></button>{/each}</div>{/if}<label class="sr-only" for={`project-picker-${task.id}`}>Add project</label><input bind:value={projectQuery} id={`project-picker-${task.id}`} role="combobox" aria-expanded={projectMenuOpen} aria-controls={`project-options-${task.id}`} aria-activedescendant={activeOptionId} aria-autocomplete="list" autocomplete="off" placeholder={assignedProjects.length?'Add another project…':'Add a project…'} disabled={projectBusy} onfocus={()=>projectMenuOpen=true} onclick={()=>projectMenuOpen=true} oninput={()=>{projectMenuOpen=true;projectActiveIndex=0;}} onkeydown={projectKeydown}>{#if projectMenuOpen}<div class="project-options" id={`project-options-${task.id}`} role="listbox" aria-label="Project options">{#each matchingProjects as project,index (project.id)}<button id={`project-option-${task.id}-${index}`} type="button" role="option" aria-selected={projectActiveIndex===index} class:active={projectActiveIndex===index} disabled={projectBusy} onpointerenter={()=>projectActiveIndex=index} onmousedown={(event)=>event.preventDefault()} onclick={()=>addProject(project)}>{project.name}</button>{/each}<button id={`project-option-${task.id}-${matchingProjects.length}`} type="button" class="new-project-option" class:active={projectActiveIndex===matchingProjects.length} role="option" aria-selected={projectActiveIndex===matchingProjects.length} disabled={projectBusy} onpointerenter={()=>projectActiveIndex=matchingProjects.length} onmousedown={(event)=>event.preventDefault()} onclick={createProject}>+ New project{projectQuery.trim()?` “${projectQuery.trim()}”`:''}</button></div>{/if}</div>{#if projectBusy}<p class="project-busy" role="status"><span class="spinner" aria-hidden="true"></span>Updating projects…</p>{/if}{#if projectError}<p class="danger project-error" role="alert">{projectError}</p>{/if}</section>
-    {#if task.state==='open'&&profiles.length}<form class="stack" method="POST" action={taskAction('schedule')} onsubmit={saveSchedule}>
+    {#if schedule && task.state==='open'&&profiles.length}<form class="stack" data-task-autosave method="POST" action={taskAction('schedule')} onsubmit={saveSchedule}>
       <input type="hidden" name="profileId" value={profileId}><input type="hidden" name="taskId" value={task.id}>
-      <div class="form-grid"><label>Start date<input type="date" name="startDate" value={task.start_date??''} disabled={scheduleBusy}></label><label>Assigned to<select name="assigneeId" value={task.start_date?(task.assignee_id===null?'everyone':String(task.assignee_id)):'none'} disabled={scheduleBusy} onchange={saveSchedule}><option value="none">No one</option>{#each profiles as profile (profile.id)}<option value={String(profile.id)}>{profile.name}</option>{/each}<option value="everyone">Everyone</option></select></label></div>
-      <p class="muted">Assignment saves immediately. Appears in Now from its start date, or today if no date is set. Choose No one to remove it from all queues.</p>
-      {#if scheduleError}<p class="danger" role="alert">{scheduleError}</p>{/if}<div><button class="secondary" disabled={scheduleBusy}>{scheduleBusy?'Saving…':'Save schedule'}</button></div>
+      <div class="form-grid">
+        <label>Start date<input type="date" name="startDate" oninput={event=>scheduling.edit({date:event.currentTarget.value})} value={schedule.date} disabled={scheduling.locked}></label>
+        <label>Assigned to<select name="assigneeId" value={schedule.assignee} disabled={scheduling.locked}
+          onchange={event=>{scheduling.edit({assignee:event.currentTarget.value});void saveSchedule(event);}}>
+          {#if task.start_date}<option value="none">No one (remove schedule)</option>
+          {:else}<option value="" disabled>No one (unscheduled)</option>{/if}
+          {#each profiles as profile (profile.id)}<option value={String(profile.id)}>{profile.name}</option>{/each}
+          <option value="everyone">Everyone</option>
+        </select></label>
+      </div>
+      <p class="muted">{task.start_date?'':'Unscheduled. '}Choosing a recipient saves immediately. A blank date starts today.</p>
+      {#if scheduling.otherAuthor}<p class="danger" role="alert">Switch back to {schedule.actor.name} to save this schedule, or discard the changes.</p>{/if}
+      {#if scheduling.error}<p class="danger" role="alert">{scheduling.error}</p>{/if}
+      {#if scheduling.cleanup}
+        <p class="danger" role="alert">Schedule saved. The old draft could return on reload. Retry draft cleanup before reloading.</p>
+        <button type="button" class="secondary" disabled={scheduling.busy} onclick={()=>scheduling.retryCleanup()}>Retry draft cleanup</button>
+      {/if}
+      {#if scheduling.unsafe}<p class="danger" role="alert">Schedule recovery is unavailable. Keep this tab open until saved.</p>{/if}
+      <div class="actions">
+        <button class="secondary" disabled={scheduling.locked||(scheduling.cleanup&&!scheduling.dirty)}>{scheduling.busy?'Saving…':'Save schedule'}</button>
+        {#if scheduling.dirty}<button type="button" class="secondary" disabled={scheduling.busy} onclick={()=>scheduling.discard()}>Discard schedule changes</button>{/if}
+        {#if task.start_date}<button name="remove" class="secondary" disabled={scheduling.locked}>Remove schedule</button>{/if}
+      </div>
     </form>{/if}
-    <DependencyEditor taskId={task.id} {allTasks} {actionQuery} prerequisites={meta.prerequisites} dependents={meta.dependents} />
+    <DependencyEditor {trackRelationship} taskId={task.id} taskKey={task.key} {allTasks} {actionQuery} prerequisites={meta.prerequisites} dependents={meta.dependents} />
     <div class="task-footer">
       <details><summary>History</summary>{#if meta.history.length}<ol class="history-list">{#each meta.history as event (event.id)}<li><strong>{String(event.event_type).replaceAll('_',' ')}</strong> <small>{event.created_at}</small></li>{/each}</ol>{:else}<p class="muted">No history.</p>{/if}</details>
-      <div class="task-delete"><ConfirmDialog action={taskAction('deleteTask')} id={task.id} dialogKey={`task-editor-${mode}-${task.id}`} label={`Delete ${task.title}`} triggerText="Delete" description="This permanently deletes the task from every profile, plan, and project." /></div>
+      <div class="task-delete"><ConfirmDialog stateVersion={task.stateVersion??0} action={taskAction('deleteTask')} id={task.id} dialogKey={`task-editor-${mode}-${task.id}`} label={`Delete ${task.title}`} triggerText="Delete" description="This permanently deletes the task from every profile, plan, and project." /></div>
     </div>
   </div>{/if}
 </article>

@@ -8,13 +8,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import org.json.JSONObject
 
 @Composable fun ChatScreen(model: AppModel, snapshot: Snapshot) {
-    var text by rememberSaveable { mutableStateOf("") }
+    val owner = captureOwner(model.server, snapshot.planId, snapshot.actorKey)
+    val draft = model.drafts.read(owner)
     var deleting by remember { mutableStateOf<Int?>(null) }
     val rows = snapshot.data.rows("messages")
     val groups = rows.groupBy { it.optInt("id") }
@@ -48,7 +48,7 @@ import org.json.JSONObject
                             }
                         } else { Text(payload.text("title"), style = MaterialTheme.typography.titleMedium); Text(payload.text("details"), style = MaterialTheme.typography.bodySmall) }
                         if (proposal.text("status") == "pending") Row {
-                            Button(onClick = { model.act("accept", mapOf("id" to proposal.optInt("proposal_id").toString(), "reviewVersion" to "3")) }, enabled = !model.busy) { Text("Accept") }
+                            Button(onClick = { model.act("accept", mapOf("id" to proposal.optInt("proposal_id").toString(), "reviewVersion" to "3", "reviewToken" to payload.text("reviewToken"))) }, enabled = !model.busy) { Text("Accept") }
                             TextButton(onClick = { model.act("reject", mapOf("id" to proposal.optInt("proposal_id").toString())) }, enabled = !model.busy) { Text("Dismiss") }
                         } else Text(proposal.text("status"), style = MaterialTheme.typography.labelSmall)
                     }
@@ -63,15 +63,16 @@ import org.json.JSONObject
             if (model.query.isNotEmpty()) item { TextButton(onClick = { model.navigate("chat") }, enabled = !model.busy) { Text("Latest messages") } }
         }
         Column(Modifier.padding(16.dp)) {
-            OutlinedTextField(text, { text = it }, label = { Text("Capture a thought") }, minLines = 2, maxLines = 5, modifier = Modifier.fillMaxWidth(), enabled = !model.busy)
-            Button(onClick = { model.act("send", mapOf("content" to text)) { text = "" } }, enabled = !model.busy && text.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text(if (model.busy) "Working…" else "Send") }
-            Text("AI proposes changes. You decide what to accept.", style = MaterialTheme.typography.bodySmall)
+            OutlinedTextField(draft.text, { model.drafts.write(owner, it) }, label = { Text("Capture a thought") }, minLines = 2, maxLines = 5, modifier = Modifier.fillMaxWidth(), enabled = owner.isNotBlank())
+            Button(onClick = { model.sendCapture(snapshot, draft) }, enabled = !model.offline && !model.busy && draft.text.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text(if (model.busy) "Working…" else "Send") }
+            Text(if (model.offline) "Offline. Your draft stays on this device." else "AI proposes changes. You decide what to accept.", style = MaterialTheme.typography.bodySmall)
         }
     }
     deleting?.let { id -> AlertDialog(onDismissRequest = { deleting = null }, title = { Text("Delete this message?") }, text = { Text("Its suggestions will be removed. Accepted tasks are kept.") }, confirmButton = { TextButton(onClick = { model.act("delete", mapOf("id" to id.toString())) { deleting = null } }, enabled = !model.busy) { Text("Delete") } }, dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } }) }
 }
 
-@Composable fun CheckPlanSheet(model: AppModel, result: JSONObject) {
+@Composable fun CheckPlanSheet(model: AppModel, check: PlanCheck) {
+    val result = check.result
     ModalBottomSheet(onDismissRequest = { if (!model.busy) model.checkResult = null }) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Plan check", style = MaterialTheme.typography.headlineSmall)
@@ -79,14 +80,19 @@ import org.json.JSONObject
             if (model.error.isNotEmpty()) Text(model.error, color = MaterialTheme.colorScheme.error)
             val concerns = result.rows("concerns")
             if (concerns.isEmpty() && result.rows("dueTasks").isEmpty() && result.rows("startWarnings").isEmpty()) Text("No concerns found.")
-            fun resolve(id: Int, choice: String) { model.act("concern", mapOf("taskId" to id.toString(), "choice" to choice)) { model.checkResult = null } }
+            fun resolve(id: Int, choice: String) = model.resolveConcern(check, id, choice)
             result.rows("dueTasks").forEach { task ->
                 Text(task.text("title"))
                 if (task.text("otherQueueOwner").isNotEmpty()) QueueOwner(task.text("otherQueueOwner"))
                 else TextButton(onClick = { resolve(task.getInt("id"), "Add") }, enabled = !model.busy) { Text("Queue up") }
             }
             result.rows("startWarnings").forEach { task ->
-                Text(task.text("title")); Text("Due ${task.text("dueAt")} · Start by ${task.text("startBy", "now")}", style = MaterialTheme.typography.bodySmall)
+                val guidance = when {
+                    !task.isNull("startBy") -> "Start by ${task.text("startBy")}"
+                    task.isNull("workDays") -> "Set daily capacity to calculate a start date"
+                    else -> "Start date is outside the forecast range"
+                }
+                Text(task.text("title")); Text("Due ${task.text("dueAt")} · $guidance", style = MaterialTheme.typography.bodySmall)
                 if (task.optBoolean("planned")) Text("Already in Now")
                 else if (task.text("otherQueueOwner").isNotEmpty()) QueueOwner(task.text("otherQueueOwner"))
                 else TextButton(onClick = { resolve(task.getInt("taskId"), "Start") }, enabled = !model.busy) { Text("Queue up") }

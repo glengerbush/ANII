@@ -1,3 +1,4 @@
+import { MAX_DATABASE_UPLOAD_BYTES } from '$lib/restore-limits';
 import {afterEach, describe, expect, test, vi} from 'vitest';
 import Database from 'better-sqlite3';
 import {mkdtempSync, rmSync} from 'node:fs';
@@ -42,7 +43,7 @@ describe('frontend recovery',()=>{
     const submit=(confirmation:string,file?:File)=>{const body=new FormData();body.set('confirmation',confirmation);if(file)body.set('file',file);return settingsActions.import({request:new Request('http://localhost/settings?/import',{method:'POST',body})} as any);};
     expect(await submit('',new File(['{}'],'backup.json'))).toMatchObject({status:400});
     expect(await submit('RESTORE')).toMatchObject({status:400});
-    expect(await submit('RESTORE',new File([new Uint8Array(10_000_001)],'large.json'))).toMatchObject({status:413});
+    expect(await submit('RESTORE',new File([new Uint8Array(MAX_DATABASE_UPLOAD_BYTES+1)],'large.json'))).toMatchObject({status:413});
   });
 
   test('AI settings validate atomically and normalize the endpoint',()=>{

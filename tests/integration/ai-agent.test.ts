@@ -143,3 +143,15 @@ test('model-supplied existing IDs require lookup even if the task exists',async(
   vi.stubGlobal('fetch',vi.fn(()=>answer({tasks:[{ref:'new1',title:'New'}],dependencies:[{task:'new1',prerequisite:task}]})));
   await expect(captureAgent(id)).rejects.toMatchObject({code:'invalid_response',message:expect.stringContaining('without looking it up')});
 });
+
+test('Capture skips the dependency graph for a title edit and checks cycles across new references',()=>{
+  const db=fresh();
+  const first=createTask({title:'First'},db),last=createTask({title:'Last'},db);
+  addDependency(last,first,db);
+  const queries=vi.spyOn(db,'prepare');
+  validateChangeSet({updates:[{id:first,changes:{title:'Edited'}}]},db);
+  expect(queries.mock.calls.some(([sql])=>/FROM dependencies\s*$/i.test(sql))).toBe(false);
+  expect(()=>validateChangeSet({tasks:[{ref:'middle',title:'Middle'}],dependencies:[
+    {task:first,prerequisite:'middle'},{task:'middle',prerequisite:last}
+  ]},db)).toThrow(/cycle/);
+});

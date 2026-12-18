@@ -2,13 +2,26 @@
 // Then: node tests/browser/plan-suggestions.cjs (requires Playwright + Chromium).
 // NODE_PATH may point to a bundled Playwright installation.
 const {chromium}=require('playwright');
+const http=require('node:http');
 const assert=require('node:assert/strict');
 const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
 
 (async()=>{
   const browser=await chromium.launch({headless:true});
+  let concerns=[];
+  const model=http.createServer(async (req,res)=>{
+    if(req.url==='/v1/models'){
+      res.writeHead(200,{'content-type':'application/json'});
+      return res.end(JSON.stringify({data:[{id:'fixture'}]}));
+    }
+    for await(const _ of req){} // consume the request before returning the model result
+    res.writeHead(200,{'content-type':'text/event-stream'});
+    const delta={content:JSON.stringify({concerns})};
+    res.end(`data: ${JSON.stringify({choices:[{delta,finish_reason:'stop'}]})}\n\ndata: [DONE]\n\n`);
+  });
+  await new Promise(resolve=>model.listen(0,'127.0.0.1',resolve));
   try{
-    const page=await browser.newPage();
+    const page=await browser.newPage({serviceWorkers:'block',extraHTTPHeaders:{origin}});
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     const profileName=`Suggestions ${Date.now()}`;
     await page.request.post(`${origin}/settings?/createProfile`,{form:{name:profileName}});
@@ -32,12 +45,13 @@ const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
       assert((await page.request.post(`${origin}/now?/remove`,{form:{id:String(id),profileId,planDate:date}})).ok());
     }
     await page.reload();await page.waitForLoadState('networkidle');
-    // Fix only model output; all choice submissions use the real route and database.
-    await page.route('**/now/check',route=>route.fulfill({contentType:'application/x-ndjson',body:JSON.stringify({type:'done',result:{checked:true,
-      dueTasks:[{id:dueId,title:'Missing deadline',due_at:date}],
-      startWarnings:[{taskId:startId,title:'Start early',dueAt:nextDate,startBy:date,effortMinutes:15,workDays:1,leadDays:0,bufferDays:2,prerequisites:[],incompleteEstimates:[],planned:false}],
-      concerns:ids.map((taskId,i)=>({taskId,basis:'deadline',observation:`Concern ${i+1}`,reason:'A task-specific scheduling conflict',choices:['Keep','Move']}))
-    }})+'\n'}));
+    // Use a local model fixture and the live Check plan stream, including the review origin.
+    const settings=await page.request.post(origin+'/settings?/save',{
+      headers:{'x-sveltekit-action':'true',accept:'application/json'},
+      form:{aiUrl:'http://127.0.0.1:'+model.address().port,model:'fixture',currentPriorities:'Make time for the deadline'}
+    });
+    assert.equal((await settings.json()).type,'success',await settings.text());
+    concerns=ids.map((taskId,i)=>({taskId,basis:'priority',observation:`Concern ${i+1}`,reason:'A task-specific scheduling conflict',choices:['Keep','Move']}));
     await page.getByRole('button',{name:'Check plan',exact:true}).click();
     const suggestions=page.getByRole('region',{name:'Sanity check concerns'});
     await suggestions.getByText('Concern 3',{exact:true}).waitFor();
@@ -78,7 +92,15 @@ const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
     await choose(suggestions.getByRole('button',{name:'Keep',exact:true}));
     assert.equal(await suggestions.count(),0);
     await page.getByText('All plan suggestions reviewed.',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'Check plan',exact:true}).click();
+    await suggestions.getByText('Concern 1',{exact:true}).waitFor();
+    const renamed=await page.request.post(origin+'/now?/edit',{form:{id:String(ids[0]),title:'Edited elsewhere'}});
+    assert(renamed.ok());
+    await choose(suggestions.getByRole('button',{name:'Move',exact:true}).first());
+    await page.getByRole('alert').filter({hasText:'Run Check plan again'}).waitFor({timeout:5000});
+    const now=await (await page.request.get(origin+'/api/mobile/now')).json();
+    assert(now.data.tasks.some(t=>t.id===ids[0] && t.title==='Edited elsewhere'));
     assert.deepEqual(errors,[]);
     console.log('PASS: task names; Keep/Move resolve individually; Add/Start preserve suggestions; failed saves retain suggestions; real plan mutations; no browser errors');
-  }finally{await browser.close();}
+  }finally{await browser.close();model.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

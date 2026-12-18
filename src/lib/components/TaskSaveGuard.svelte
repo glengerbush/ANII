@@ -26,7 +26,10 @@
     let submitting = false;
     const submit = (event: SubmitEvent) => {
       const form = event.target;
-      if (!(form instanceof HTMLFormElement) || form.hasAttribute('data-task-autosave') || replaying.has(form) || !saves.pending) return;
+      // Task and Chore actions snapshot the click before flushing. Replaying
+      // those forms here would submit another writer's refreshed values.
+      if (!(form instanceof HTMLFormElement) || form.method === 'dialog' ||
+          form.closest('[data-flush-task-saves]') || replaying.has(form) || !saves.pending) return;
       // Native task actions also unload the editor (complete, move, profile switch, etc.).
       event.preventDefault();event.stopImmediatePropagation();
       if (submitting) return;

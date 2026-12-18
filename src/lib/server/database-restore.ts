@@ -5,16 +5,17 @@ import { chmodSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { database, databasePath, type AppDatabase } from '$lib/server/db';
-import { exportData, importData, SNAPSHOT_TABLES, validateImportData } from '$lib/server/repository';
+import { syncTables } from './db/sync-migration';
+import { SNAPSHOT_TABLES, validateImportData, validateSnapshotRows, replaceValidatedRows, type SnapshotRows, type SnapshotRow } from '$lib/server/repository';
 import {RESTORE_STAGING_PREFIX} from '$lib/server/restore-staging';
 
-export const MAX_DATABASE_UPLOAD_BYTES=10_000_000;
+import { DatabaseRestoreError, receiveUpload, stageJson } from './restore-upload';
+import { MAX_DATABASE_UPLOAD_BYTES } from '$lib/restore-limits';
+import { checkPlan } from '$lib/domain/plan-identity';
+import { currentPlanId } from './repository';
+export { DatabaseRestoreError, MAX_DATABASE_UPLOAD_BYTES };
 const sqliteMagic=Buffer.from('SQLite format 3\0');
 let restoreInProgress=false;
-
-export class DatabaseRestoreError extends Error {
-  constructor(message:string,public status=400){super(message);this.name='DatabaseRestoreError';}
-}
 
 type Column={name:string;type:string;notnull:number;dflt_value:string|null;pk:number};
 type RestoreOptions={liveDatabase?:AppDatabase;livePath?:string;stagingRoot?:string;cleanupStaging?:(path:string)=>Promise<void>;prepareRecoveryDirectory?:(path:string)=>Promise<void>;cleanupRecoveryArtifact?:(path:string)=>Promise<void>};
@@ -24,11 +25,12 @@ function configureReadOnly(db:Database.Database){db.pragma('trusted_schema = OFF
 function checkIntegrity(db:Database.Database){
   const integrity=db.pragma('integrity_check') as {integrity_check:string}[];
   if(integrity.length!==1||integrity[0]?.integrity_check!=='ok')fail('SQLite backup failed its integrity check.');
-  if((db.pragma('foreign_key_check') as unknown[]).length)fail('SQLite backup contains invalid foreign keys.');
+  if(db.prepare('PRAGMA foreign_key_check').get())fail('SQLite backup contains invalid foreign keys.');
 }
 function columns(db:Database.Database,table:string){return (db.prepare(`PRAGMA table_info(${table})`).all() as Column[]).map(({name,type,notnull,dflt_value,pk})=>({name,type,notnull,dflt_value,pk}));}
 function checkSchema(source:Database.Database,live:Database.Database){
-  const tables=(source.prepare(`SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`).all() as {name:string}[]).map((row)=>row.name);
+  // Never import another server's identity, cursors or command receipts.
+  const tables=(source.prepare(`SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`).all() as {name:string}[]).map((row)=>row.name).filter(name=>!syncTables.some(t=>t===name));
   const legacy=SNAPSHOT_TABLES.filter(table=>!['chores','chore_assignees','chore_occurrences'].includes(table)).sort();
   if(JSON.stringify(tables)!==JSON.stringify([...SNAPSHOT_TABLES].sort())&&JSON.stringify(tables)!==JSON.stringify(legacy))fail('Database file is not a current ANII database backup.');
   for(const table of tables){
@@ -36,7 +38,7 @@ function checkSchema(source:Database.Database,live:Database.Database){
     const liveColumns=columns(live,table).filter(column=>!(table==='tasks'&&column.name==='creator_id'&&!sourceColumns.some(c=>c.name==='creator_id')));
     if(JSON.stringify(sourceColumns)!==JSON.stringify(liveColumns))fail('Database file uses an incompatible ANII database schema.');
   }
-
+  return new Set(tables);
 }
 function stamp(){return new Date().toISOString().replace(/[:.]/g,'-');}
 async function defaultPrepareRecoveryDirectory(path:string){await mkdir(path,{recursive:true,mode:0o700});chmodSync(path,0o700);}
@@ -52,35 +54,79 @@ async function createRecoveryBackup(liveDatabase:AppDatabase,livePath:string,pre
   }catch{await Promise.allSettled([path,`${path}-wal`,`${path}-shm`].map((artifact)=>cleanupArtifact(artifact)));fail('Could not create and verify the recovery backup. Current data was not changed.',500);}
 }
 
-export async function restoreDatabaseBytes(bytes:Uint8Array,options:RestoreOptions={}){
+async function replace(rows:SnapshotRows,options:RestoreOptions){
+  const live=options.liveDatabase??database;
+  const recovery=await createRecoveryBackup(live,options.livePath??databasePath,
+    options.prepareRecoveryDirectory??defaultPrepareRecoveryDirectory,
+    options.cleanupRecoveryArtifact??((path)=>rm(path,{force:true})));
+  try{replaceValidatedRows(rows,live.sqlite);}
+  catch{fail(`Restore failed. Current data was not changed. Recovery backup ${recovery.name} was retained.`,500);}
+  return {recoveryBackupPath:recovery.path,recoveryBackupName:recovery.name};
+}
+
+export async function restoreUpload(input:Request|Uint8Array,format:'json'|'sqlite',options:RestoreOptions={}){
   if(restoreInProgress)fail('Another database restore is already in progress.',409);
-  if(bytes.byteLength<sqliteMagic.length||!Buffer.from(bytes.subarray(0,sqliteMagic.length)).equals(sqliteMagic))fail('Choose a valid SQLite backup file.');
   restoreInProgress=true;
-  const liveDatabase=options.liveDatabase??database;const livePath=options.livePath??databasePath;const root=options.stagingRoot??tmpdir();const cleanup=options.cleanupStaging??((path:string)=>rm(path,{recursive:true,force:true}));const prepareRecoveryDirectory=options.prepareRecoveryDirectory??defaultPrepareRecoveryDirectory;const cleanupRecoveryArtifact=options.cleanupRecoveryArtifact??((path:string)=>rm(path,{force:true}));let stagingDirectory:string|undefined;let source:Database.Database|undefined;let outcome:{recoveryBackupPath:string;recoveryBackupName:string;warning?:string}|undefined;
+  const live=(options.liveDatabase??database).sqlite;
+  const cleanup=options.cleanupStaging??((path:string)=>rm(path,{recursive:true,force:true}));
+  let directory:string|undefined,source:Database.Database|undefined;
+  let outcome:{recoveryBackupPath:string;recoveryBackupName:string;warning?:string}|undefined;
   try{
-    stagingDirectory=await mkdtemp(join(root,RESTORE_STAGING_PREFIX));const stagedPath=join(stagingDirectory,'upload.db');await writeFile(stagedPath,bytes,{mode:0o600,flag:'wx'});
+    directory=await mkdtemp(join(options.stagingRoot??tmpdir(),RESTORE_STAGING_PREFIX));
+    const path=join(directory,'upload');
+    if(input instanceof Uint8Array){
+      if(input.byteLength>MAX_DATABASE_UPLOAD_BYTES)fail('Backup is too large.',413);
+      if(!Buffer.from(input.subarray(0,sqliteMagic.length)).equals(sqliteMagic))fail('Choose a valid SQLite backup file.');
+      await writeFile(path,input,{mode:0o600,flag:'wx'});
+    }else{
+      const fields=await receiveUpload(input,path);
+      if(fields.has('planId'))checkPlan(String(fields.get('planId')),currentPlanId(live));
+    }
+    let rows:SnapshotRows;
     try{
-      source=new Database(stagedPath,{readonly:true,fileMustExist:true});configureReadOnly(source);checkIntegrity(source);checkSchema(source,liveDatabase.sqlite);
-      const snapshot=validateImportData(exportData(source),liveDatabase.sqlite);source.close();source=undefined;
-      const recovery=await createRecoveryBackup(liveDatabase,livePath,prepareRecoveryDirectory,cleanupRecoveryArtifact);
-      try{importData(snapshot,liveDatabase.sqlite);}catch{throw new DatabaseRestoreError(`Restore failed. Current data was not changed. Recovery backup ${recovery.name} was retained.`,500);}
-      outcome={recoveryBackupPath:recovery.path,recoveryBackupName:recovery.name};return outcome;
-    }catch(error){if(error instanceof DatabaseRestoreError)throw error;throw new DatabaseRestoreError('Database file is not a valid supported ANII database backup.');}
+      if(format==='json'){
+        source=new Database(join(directory,'rows.db'));
+        rows=await stageJson(path,source);
+        configureReadOnly(source);
+      }else{
+        source=new Database(path,{readonly:true,fileMustExist:true});
+        configureReadOnly(source);
+        checkIntegrity(source);
+        const tables=checkSchema(source,live);
+        const staged=source;
+        rows=function*(table){
+          if(!tables.has(table))return;
+          for(const row of staged.prepare(`SELECT * FROM ${table}`).iterate() as Iterable<SnapshotRow>){
+            if(table==='tasks'&&!Object.hasOwn(row,'creator_id'))row.creator_id=null;
+            yield row;
+          }
+        };
+      }
+      validateSnapshotRows(rows,live);
+    }catch(error){
+      if(error instanceof DatabaseRestoreError)throw error;
+      if(error instanceof Error && /valid timezone/.test(error.message))fail(error.message);
+      fail('File is not a valid supported ANII database backup.');
+    }
+    outcome=await replace(rows,options);
+    return outcome;
   }finally{
-    try{source?.close();}catch{if(outcome)outcome.warning='Database restored, but temporary-file cleanup needs attention.';}
-    if(stagingDirectory)try{await cleanup(stagingDirectory);}catch{if(outcome)outcome.warning='Database restored, but temporary-file cleanup needs attention.';}
+    const warning='Database restored, but temporary-file cleanup needs attention.';
+    try{source?.close();}catch{if(outcome)outcome.warning=warning;}
+    if(directory)try{await cleanup(directory);}catch{if(outcome)outcome.warning=warning;}
     restoreInProgress=false;
   }
+}
+
+export function restoreDatabaseBytes(bytes:Uint8Array,options:RestoreOptions={}){
+  return restoreUpload(bytes,'sqlite',options);
 }
 
 export async function restoreJsonData(raw:unknown,options:RestoreOptions={}){
   if(restoreInProgress)fail('Another database restore is already in progress.',409);
   restoreInProgress=true;
-  const liveDatabase=options.liveDatabase??database;
   try{
-    const snapshot=validateImportData(raw,liveDatabase.sqlite);
-    const recovery=await createRecoveryBackup(liveDatabase,options.livePath??databasePath,options.prepareRecoveryDirectory??defaultPrepareRecoveryDirectory,options.cleanupRecoveryArtifact??((path)=>rm(path,{force:true})));
-    try{importData(snapshot,liveDatabase.sqlite);}catch{fail(`Restore failed. Current data was not changed. Recovery backup ${recovery.name} was retained.`,500);}
-    return {recoveryBackupPath:recovery.path,recoveryBackupName:recovery.name};
+    const {tables}=validateImportData(raw,(options.liveDatabase??database).sqlite);
+    return await replace(table=>tables[table],options);
   }finally{restoreInProgress=false;}
 }

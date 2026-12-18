@@ -4,7 +4,7 @@ const assert=require('node:assert/strict');
 const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
 (async()=>{
  for(const [engine,name] of [[chromium,'chromium'],[webkit,'webkit']]){
-  const browser=await engine.launch({headless:true});
+  const browser=await engine.launch({headless:true,...(name==='webkit' && process.env.WEBKIT_PATH ? {executablePath:process.env.WEBKIT_PATH} : {})});
   try{
    const context=await browser.newContext({viewport:{width:375,height:812},isMobile:true,hasTouch:true});
    const page=await context.newPage();page.setDefaultTimeout(15000);
@@ -37,6 +37,12 @@ const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
    await toggle.click();await menu.getByRole('link',{name:'Settings',exact:true}).click();await page.waitForURL('**/settings');await menu.waitFor({state:'hidden'});
    await bottom.getByRole('link',{name:'Backlog',exact:true}).click();await page.waitForURL('**/backlog');
    assert.equal(await bottom.locator('[aria-current=page]').textContent(),'Backlog');
+   // Native toggle fires later. Dismiss in the same JS task as the open.
+   assert(await toggle.evaluate(el=>{
+     el.click();
+     document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+     return !el.parentElement.open;
+   }));
    await toggle.click();await page.mouse.click(10, 600);await menu.waitFor({state:'hidden'});
    await page.getByRole('button',{name:'Open capture chat',exact:true}).filter({visible:true}).click();
    await page.getByRole('dialog',{name:'Capture chat'}).waitFor();

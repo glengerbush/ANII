@@ -5,7 +5,7 @@ const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
 (async()=>{
  const browser=await chromium.launch({headless:true});
  try{
-  const page=await browser.newPage({viewport:{width:1440,height:1000}});const errors=[];
+  const page=await browser.newPage({serviceWorkers:'block',extraHTTPHeaders:{origin},viewport:{width:1440,height:1000}});const errors=[];
   page.on('pageerror',error=>errors.push(error.message));
   async function navigate(url){await page.goto(url);await page.waitForLoadState('networkidle');}
   const suffix=Date.now();const mine=`Calendar mine ${suffix}`,shared=`Calendar shared ${suffix}`,theirs=`Calendar assigned ${suffix}`,unscheduled=`Calendar unscheduled ${suffix}`;
@@ -15,11 +15,22 @@ const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
   const profile=page.getByRole('combobox',{name:'Active profile'}).first();
   const other=await profile.locator('option').filter({hasText:`Calendar colleague ${suffix}`}).getAttribute('value');
   
+  async function confirmComposition(input){
+    const allowed=await input.evaluate(field=>{
+      field.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+      const result=[{isComposing:true,keyCode:13},{isComposing:false,keyCode:229}].every(signal=>
+        field.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',...signal,bubbles:true,cancelable:true})));
+      field.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}));
+      return result;
+    });
+    assert(allowed,'IME confirmation must reach the input without triggering an action');
+  }
   const day=page.locator('.current-day .day-space');const modal=page.getByRole('dialog');
   async function search(title){const box=await day.boundingBox();await day.click({position:{x:8,y:box.height-8}});await page.getByRole('searchbox',{name:'Search tasks'}).fill(title);await page.getByRole('button',{name:new RegExp(`Schedule ${title}`)}).waitFor();}
   async function saved(click){const response=page.waitForResponse(r=>r.url().includes('?/schedule'));await click();assert((await response).ok());await modal.waitFor({state:'hidden'});}
   await search(mine);await page.screenshot({path:'/tmp/anii-calendar-picker.png',fullPage:true});assert.equal(await modal.locator('.result').count(),1);
   assert(await page.getByRole('searchbox',{name:'Search tasks'}).evaluate(el=>document.activeElement===el));
+  await confirmComposition(page.getByRole('searchbox',{name:'Search tasks'}));
   await page.keyboard.press('Escape');await modal.waitFor({state:'hidden'});await page.waitForFunction(()=>document.activeElement?.matches('.current-day .day-space')); 
   await search(mine);await page.route('**/calendar?/schedule',route=>route.abort());
   await modal.locator('.select-task').click();await modal.getByRole('alert').filter({hasText:'Check your connection'}).waitFor();
@@ -52,6 +63,16 @@ const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
   await modal.getByRole('button',{name:'Remove schedule',exact:true}).click();await modal.waitFor({state:'hidden'});
   await navigate(`${origin}/backlog`);await page.getByRole('button',{name:`Edit ${mine}`,exact:true}).waitFor();
   await page.waitForLoadState('networkidle');
+  await page.getByRole('button',{name:'Edit '+mine,exact:true}).click();
+  await page.getByRole('button',{name:'Add dependency'}).click();
+  const dependency=page.getByRole('combobox',{name:'Prerequisite task'});
+  await dependency.fill(shared);
+  await confirmComposition(dependency);
+  await dependency.press('Escape');
+  const projectInput=page.getByRole('combobox',{name:'Add project'});
+  await projectInput.fill('日');
+  await confirmComposition(projectInput);
+  await page.getByRole('button',{name:'Close '+mine,exact:true}).click();
   const switched=page.waitForResponse(r=>r.url().endsWith('/profile')&&r.request().method()==='POST');
   await page.getByRole('combobox',{name:'Active profile'}).first().selectOption(other);assert.equal((await switched).status(),303);await page.waitForLoadState('networkidle');
   await navigate(`${origin}/now`);await page.getByRole('button',{name:`Edit ${shared}`,exact:true}).waitFor();await page.getByRole('button',{name:`Edit ${theirs}`,exact:true}).waitFor();
@@ -60,6 +81,16 @@ const origin=process.env.TEST_ORIGIN??'http://127.0.0.1:5197';
   await saved(()=>modal.locator('select').selectOption('none'));
   assert.equal(await page.locator('.scheduled-task').filter({hasText:shared}).count(),0);
   await navigate(`${origin}/now`);assert.equal(await page.getByRole('button',{name:`Edit ${shared}`,exact:true}).count(),0);
-  assert.deepEqual(errors,[]);console.log('Calendar browser flow passed: search, assignments, filters, week/month, hide/re-add, reschedule/unschedule, mobile.');
+  for(const [date, column, direction, position] of [
+    ['1000-01-01','Wed','Previous','first'],['9999-12-31','Fri','Next','last']
+  ]){
+    await navigate(origin+'/calendar?view=week&date='+date);
+    const header=await page.locator('.weekday').filter({hasText:column}).boundingBox();
+    const cell=await page.locator('.calendar-day')[position]().boundingBox();
+    assert.equal(cell.x,header.x);
+    assert.equal(await page.locator('.day-space').count(),5);
+    assert.equal(await page.getByRole('link',{name:direction+' week'}).count(),0);
+  }
+  assert.deepEqual(errors,[]);console.log('Calendar browser flow passed: search, assignments, filters, week/month, hide/re-add, reschedule/unschedule, mobile, date limits.');
  }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

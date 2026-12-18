@@ -3,6 +3,8 @@ import { validDate, shiftDate } from '$lib/calendar';
 
 const date = z.string().refine(validDate, 'Choose a valid date.');
 const numbers = (min:number,max:number) => z.array(z.number().int().min(min).max(max)).max(max-min+1).refine(values=>new Set(values).size===values.length,'Selections must be unique.');
+export const choreTitle = z.string().trim().min(1,'Enter a chore name.').max(300,'Chore names must be at most 300 characters.')
+  .refine(title => !title.includes('\0'), 'Remove null characters from the chore name.');
 export const choreRuleSchema = z.object({
   startDate: date,
   frequency: z.enum(['daily','weekly','monthly','yearly']),
@@ -11,9 +13,25 @@ export const choreRuleSchema = z.object({
   monthDays: z.array(z.number().int().refine(n=>n===-1 || n>=1&&n<=31)).max(32).refine(v=>new Set(v).size===v.length),
   months: numbers(1,12)
 }).strict();
+export function choreRotation<T extends z.ZodType>(person: T) {
+  return z.array(person).max(100).refine(ids => new Set(ids).size === ids.length, 'Choose each person once.');
+}
+
+export const choreInput = z.strictObject({
+  title: choreTitle,
+  notes: z.string().max(10_000).default(''),
+  rule: choreRuleSchema,
+  assigneeIds: choreRotation(z.number().int().positive()),
+});
+
+export function choreFlag(value: unknown) {
+  if (value !== 'true' && value !== 'false') throw Error('Choose a valid chore state.');
+  return value === 'true';
+}
+
 export type ChoreRule = z.infer<typeof choreRuleSchema>;
 export type ChoreDefinition = {
-  id:number; title:string; notes:string; rule:ChoreRule; assigneeIds:number[];
+  id:number; key?:string; title:string; notes:string; rule:ChoreRule; assigneeIds:number[];
   active:boolean; revision:number; nextDate:string|null;
 };
 export type ChoreOccurrence = {
@@ -86,4 +104,119 @@ export function describeChoreRule(rule:ChoreRule):string {
   if(rule.monthDays.length)parts.push(`on ${rule.monthDays.map(n=>n===-1?'the last day':String(n)).join(', ')}`);
   if(rule.months.length)parts.push(rule.months.map(n=>['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][n-1]).join(', '));
   return parts.join(' · ');
+}
+
+// Pausing keeps the current occurrence. Resuming can count today only if it
+// hasn't already been processed, even if today's occurrence was completed.
+export function choreThrough(previous:string|null,day:string,resuming=false) {
+  const through=resuming?shiftDate(day,-1):day;
+  return previous && previous>through ? previous : through;
+}
+
+/** Advance the recurrence once. A null result means no write is needed.
+ * Even when no dates match, remember that we've checked through this day. */
+export function accrueChore(active:number,through:string|null,encodedRule:string,day:string) {
+  if(!active || (through && through>=day))return null;
+  const rule=choreRuleSchema.parse(JSON.parse(encodedRule));
+  const from=through?shiftDate(through,1):rule.startDate;
+  let count=0,first='',last='';
+  for(const date of occurrenceDates(rule,from,day)){
+    if(!count)first=date;
+    last=date;
+    count++;
+  }
+  return {through:day,count,first,last};
+}
+
+// Participant removal can rebase a rotation to zero even after a check-off.
+// Its predecessor then lives at the end of the remaining rotation.
+function rotationIndex(turn:number,size:number) {
+  return size ? (turn + size) % size : 0;
+}
+
+export function choreOwner(people:number[],turn:number) {
+  return people.length?people[rotationIndex(turn,people.length)]:null;
+}
+
+// If the open occurrence loses its owner it stays shared. Its eventual
+// completion must still advance to the next surviving participant.
+export function removeChoreParticipant(people:number[],turn:number,removed:number,open:boolean) {
+  const remaining=people.filter(id=>id!==removed);
+  if(!remaining.length)return 0;
+  const offset=Number(open);
+  let next=choreOwner(people,turn+offset);
+  if(next===removed)next=choreOwner(people,turn+offset+1);
+  return rotationIndex(remaining.indexOf(next!)-offset,remaining.length);
+}
+
+type Dates = Pick<ChoreOccurrence,'due_date'|'last_due_date'|'occurrence_count'>;
+export function choreBoundary(day:string,open:Dates|undefined) {
+  return {day,first:open?.due_date,last:open?.last_due_date,count:open?.occurrence_count};
+}
+
+// The action day, not the last due date, is the cutoff. A turn retained
+// through an edit or pause can end on a date the new rule would never produce.
+export function checkedChoreDates(
+  chore:{active:number;rule:string;boundary?:string|null},first:string,day:string,on:boolean | 'assign',
+  before:Record<string,unknown>,current:Record<string,unknown>
+) {
+  const {through,count}=before;
+  const changed=()=>Error('Review the changed chore dates.');
+  if(typeof through!=='string'||!validDate(through)||through>day||through<first||
+    typeof count!=='number'||!Number.isSafeInteger(count)||count<1||(count===1)!==(first===through))throw changed();
+  if(on==='assign' && (before.completed || current.completed))
+    throw Error('Reopen the chore before assigning it.');
+  if(current.completed===on){
+    if(on && (current.through!==through || current.count!==count))throw Error('A different range of dates was completed.');
+    return;
+  }
+  if(current.rule!==before.rule||current.person!==before.person||current.turn!==before.turn||current.completed!==before.completed)
+    throw Error('The chore or its turn changed. Review before continuing.');
+  if(current.through===through && current.count===count)return {split:false} as const;
+  if(!on||!chore.active||typeof current.through!=='string'||current.through<=day)throw changed();
+  const suffix=accrueChore(1,day,chore.rule,current.through);
+  if(!suffix?.count||suffix.last!==current.through||count+suffix.count!==current.count)throw changed();
+  const boundary=chore.boundary && JSON.parse(chore.boundary);
+  if(boundary && through<=boundary.day){
+    if(first!==boundary.first||through!==boundary.last||count!==boundary.count)throw changed();
+  }else if(through!==first&&!occursOn(choreRuleSchema.parse(JSON.parse(chore.rule)),through))throw changed();
+  // Reassignment moves the whole outstanding turn, including later dates.
+  if(on==='assign')return {split:false} as const;
+  return {split:true,through,count} as const;
+}
+
+export function choreTurnBlock(completed:boolean,hasNewer:boolean) {
+  if(!completed && hasNewer)return 'A newer occurrence already exists. Update that chore instead.';
+}
+export function choreTurn(turn:number,completed:boolean,hasNewer:boolean,participants:number) {
+  const blocked=choreTurnBlock(completed,hasNewer);
+  if(blocked)throw Error(blocked);
+  if(completed)return turn+1;
+  return turn>0?turn-1:rotationIndex(-1,participants);
+}
+
+// A peer may have read ahead using the old rule. Only undo a provable
+// suffix of the still-open turn. A real check-off, undo or reassignment
+// must never be erased by a delayed definition change.
+type Coverage = {first:string;last:string;count:number;person:string|null};
+export function priorChoreCoverage(
+  chore:{active:number;rule:string;generated_through:string|null;turnVersion?:number},
+  open:Pick<ChoreOccurrence,'due_date'|'last_due_date'|'occurrence_count'|'assignee_id'>|undefined,
+  day:string, before:{turn?:number;outstanding?:Coverage|null}, owner:number|null
+) {
+  const through=chore.generated_through;
+  if(!chore.active || !through || through<=day)return;
+  const prior=before.outstanding;
+  const changed=()=>new Error('The chore dates or turn changed. Review the current occurrence.');
+  if(before.turn!==(chore.turnVersion??0)||prior===undefined)throw changed();
+  const extra=accrueChore(1,day,chore.rule,through)!;
+  if(!extra.count)return {trim:false};
+  if(!open || open.last_due_date!==extra.last ||
+    open.occurrence_count!==extra.count+(prior?.count??0))throw changed();
+  if(!prior){
+    if(open.due_date!==extra.first||open.assignee_id!==owner)throw changed();
+  } else if(!Number.isSafeInteger(prior.count)||prior.count<1||open.due_date!==prior.first||
+    !validDate(prior.last)||prior.last<prior.first||prior.last>day||
+    (prior.count===1)!==(prior.first===prior.last))throw changed();
+  return {trim:true,prior};
 }

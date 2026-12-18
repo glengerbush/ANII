@@ -6,6 +6,8 @@ Existing installation and backup settings are migrated to `ai_url`; obsolete pro
 
 Capability/connection/timeout errors retain the saved message. Retry AI uses that message and current settings. Check plan reports completion, including zero concerns, and keeps deterministic deadline results when AI fails.
 
+When a proposed assignment would put a dismissed Task back in Now, the preview names the affected recipients. A dismissal that arrives after the preview requires a fresh review before approval.
+
 Plan suggestions identify their task. Keep/Move resolves only that suggestion after a successful save; failed saves retain it. Adding a missing deadline or early-start task refreshes deadline lists without clearing other suggestions. AI concerns carry a classified basis: missing-estimate-only concerns are discarded, and blocking, capacity, deadline, and priority concerns require corresponding plan facts. Missing estimates do not establish overcapacity; capacity checks use known planned duration, not the entire task's remaining effort.
 
 Browser regression: start a disposable server with `DATABASE_PATH=:memory: npm run dev -- --port 5197`, then run `node tests/browser/plan-suggestions.cjs` with Playwright and Chromium installed (or `NODE_PATH` pointing to a bundled Playwright installation). The test fixes AI output and exercises real choice actions and database changes; it does not measure live-model quality.
@@ -25,6 +27,10 @@ Capture has at most four lookup rounds, eight calls per round, 40,000 characters
 The application streams actual request/tool events, elapsed time, and any `delta.reasoning_content` text the selected model emits. Thinking is expandable and labeled as model-generated text; availability depends on the model. ANII does not invent progress percentages or expose an internal application reasoning trace. It uses the server’s configured thinking mode. Disconnecting aborts provider work; the database restore gate remains held until that work settles.
 
 ## Reviewable change sets
+
+Web and Android use the same [Check plan review](../src/lib/server/plan-check.ts). Each choice must match the plan, Profile, calendar day, Task and revisions captured before the model ran. Daily capacity, deadline buffer and current priorities must still match. Appearance changes preserve suggestions. A successful web choice advances the revision for the remaining suggestions.
+
+When a Capture proposal needs another review, the server returns HTTP 409 with `reviewRequired` containing the proposal ID and the current preview payload. This includes earlier standalone proposals edited after another device opened them. The client updates that proposal on the current history page. The user must approve again before any writes apply.
 
 Capture can create projects and tasks, edit existing tasks, and add/remove required dependencies. Editable fields are title, notes (`details`), duration, due date, remaining effort, lead time, project labels, start date/assignment, and open/completed state. Creator and audit timestamps remain app-managed.
 
@@ -48,7 +54,7 @@ Omitted fields stay unchanged; null clears optional fields. `projectIds` replace
 
 Existing numeric task IDs must be verified through task lookups. Project/user IDs come from supplied context or lookups; new project/task references are local strings. Dependency `task` depends on `prerequisite`; both can reference new or existing tasks. Limits per proposal: 10 projects, 10 new tasks, 20 edited tasks, 20 added links, and 20 removed links. Ambiguous requests produce a clarification with no changes. Truncated notes must not be reconstructed or appended to from partial text.
 
-Nothing applies until **Accept changes**. Web and Android show server-generated field changes, including before/after values. Older clients must reload/update before accepting version-3 proposals. ANII validates references, values, duplicate project names, and dependency cycles, then revalidates at acceptance. Existing task edits are rejected if their editable fields changed since the proposal was saved. Projects, task edits/creation, and dependency changes apply in one transaction; any failure rolls everything back. Dismissing leaves data untouched. Older standalone and task/dependency-only proposals remain supported.
+Nothing applies until **Accept changes**. Web and Android show server-generated field changes, including before/after values. Older clients must reload/update before accepting version-3 proposals. ANII validates references, values, duplicate project names, and dependency cycles, then revalidates at acceptance. If a referenced task, project, assignee, or reviewed relationship changes, ANII keeps the proposal pending. For changes that still validate, it refreshes the preview and requires approval of that specific revision. Projects, task edits/creation, and dependency changes apply in one transaction; any failure rolls everything back. Dismissing leaves data untouched. Older standalone and task/dependency-only proposals remain supported.
 
 For transport/UI verification without a model, run `node tests/fixtures/ai/mock-llama.mjs` and point a disposable test database's AI server URL at `http://127.0.0.1:11435`. The fixture emits thinking, a lookup, a task/dependency proposal, and zero-concern plan checks. It is not evidence of live-model extraction quality.
 

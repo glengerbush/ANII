@@ -1,0 +1,90 @@
+// Disposable server. Another client changes a field before this browser saves.
+const { chromium } = require('playwright');
+const assert = require('node:assert/strict');
+const origin = process.env.TEST_ORIGIN ?? 'http://127.0.0.1:5197';
+(async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ serviceWorkers: 'block', extraHTTPHeaders: { origin } });
+    page.setDefaultTimeout(5000);
+    const title = 'Stale notes ' + Date.now();
+    const edit = page.getByRole('button', {name: 'Edit ' + title, exact: true});
+    const notes = page.getByLabel('Notes', {exact:true});
+    const post = (action,form) => page.request.post(origin+'/backlog?/'+action, {form});
+    await post('create', {title});
+    await page.goto(origin+'/backlog', {waitUntil:'networkidle'});
+    await edit.click();
+    const id = await page.locator('form[data-task-autosave] input[name=id]').inputValue();
+    assert((await post('edit',{id,title,details:'Remote'})).ok());
+    await notes.fill('Local');
+    await notes.blur();
+    await page.getByRole('alert').filter({hasText:'changed on another device'}).waitFor();
+    const discard = page.getByRole('button', {name:'Discard task edits',exact:true});
+    assert.equal(await discard.count(),1,'Discard must be possible after conflicting saves');
+    await discard.click();
+    await page.waitForFunction(()=>document.querySelector('textarea[name=details]')?.value==='Remote');
+    await notes.fill('Merged');
+    await notes.blur();
+    await page.locator('.task-save').getByText('Saved',{exact:true}).waitFor();
+    await page.locator('.rail a[href="/projects"]').first().click();
+    await page.waitForURL('**/projects');
+    await page.goto(origin+'/backlog',{waitUntil:'networkidle'});
+    await edit.click();
+    assert.equal(await notes.inputValue(),'Merged');
+    for (const value of ['First\nSecond','First\nThird']) {
+      await notes.fill(value);
+      await notes.blur();
+      await page.locator('.task-save').getByText('Saved',{exact:true}).waitFor();
+    }
+    const loseReply=()=>page.route(url=>url.searchParams.has('/edit'),async route=>{
+      const saved=await route.fetch();
+      assert.equal((await saved.json()).type,'success');
+      await route.abort('internetdisconnected');
+    },{times:1});
+    await loseReply();
+    await notes.fill('Confirmed\nNotes');
+    await notes.blur();
+    await page.locator('.task-save').getByText('Not saved',{exact:true}).waitFor();
+    await page.reload({waitUntil:'networkidle'});
+    assert.equal(await notes.count(),0,'The matching confirmed draft must not reopen the editor');
+    assert((await post('edit',{id,title,details:'Peer update'})).ok());
+    await page.reload({waitUntil:'networkidle'});
+    await edit.click();
+    assert.equal(await notes.inputValue(),'Peer update');
+    await loseReply();
+    await notes.fill('Unacknowledged');
+    await notes.blur();
+    await page.locator('.task-save').getByText('Not saved',{exact:true}).waitFor();
+    await notes.fill('Peer update');
+    await notes.blur();
+    await page.locator('.task-save').getByText('Saved',{exact:true}).waitFor();
+    await page.reload({waitUntil:'networkidle'});
+    await edit.click();
+    assert.equal(await notes.inputValue(),'Peer update','Undo after losing a reply must reach the server');
+    await loseReply();
+    await notes.fill('Sent');
+    await notes.blur();
+    await page.locator('.task-save').getByText('Not saved',{exact:true}).waitFor();
+    assert((await post('edit',{id,title,details:'Another peer'})).ok());
+    await notes.fill('Peer update');
+    await notes.blur();
+    await page.getByRole('alert').filter({hasText:'changed on another device'}).waitFor();
+    await discard.click();
+    await page.waitForFunction(()=>document.querySelector('textarea[name=details]')?.value==='Another peer');
+    await loseReply();
+    await notes.fill('Sent again');
+    await notes.blur();
+    await page.locator('.task-save').getByText('Not saved',{exact:true}).waitFor();
+    await notes.fill('Newer unsaved edit');
+    await page.reload({waitUntil:'networkidle'});
+    assert.equal(await notes.inputValue(),'Newer unsaved edit');
+    await page.getByRole('button',{name:'Save recovered edits',exact:true}).click();
+    await page.locator('.task-save').getByText('Saved',{exact:true}).waitFor();
+    await page.reload({waitUntil:'networkidle'});
+    await edit.click();
+    assert.equal(await notes.inputValue(),'Newer unsaved edit');
+    console.log('PASS: declined Task draft releases navigation and keeps the peer edit as the next baseline.');
+  } finally {
+    await browser.close();
+  }
+})().catch(error => {console.error(error);process.exitCode=1;});

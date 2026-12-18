@@ -1,3 +1,4 @@
+import { MAX_DATABASE_UPLOAD_BYTES } from '$lib/restore-limits';
 import { actions as backlogActions, load as backlogLoad } from '../../src/routes/backlog/+page.server';
 import { describe, expect, test, vi } from 'vitest';
 import { load as layoutLoad } from '../../src/routes/+layout.server';
@@ -43,9 +44,9 @@ describe('offline and progressive routes',()=>{
     finally{database.sqlite.prepare(`DELETE FROM profiles WHERE name=? COLLATE NOCASE`).run(name);}
   });
 
-  test('Settings database restore requires explicit confirmation and enforces the 10 MB limit',async()=>{
+  test('Settings database restore requires explicit confirmation and enforces the upload limit',async()=>{
     const submit=async(file:File|undefined,confirmation:string)=>{const body=new FormData();if(file)body.set('file',file);body.set('confirmation',confirmation);return (settingsActions.restoreDatabase as any)({request:new Request('http://localhost/settings?/restoreDatabase',{method:'POST',body})});};
-    await expect(submit(new File([new Uint8Array(32)],'backup.db'),'wrong')).resolves.toMatchObject({status:400});await expect(submit(undefined,'RESTORE')).resolves.toMatchObject({status:400});await expect(submit(new File([new Uint8Array(10_000_001)],'backup.db'),'RESTORE')).resolves.toMatchObject({status:413});
+    await expect(submit(new File([new Uint8Array(32)],'backup.db'),'wrong')).resolves.toMatchObject({status:400});await expect(submit(undefined,'RESTORE')).resolves.toMatchObject({status:400});await expect(submit(new File([new Uint8Array(MAX_DATABASE_UPLOAD_BYTES+1)],'backup.db'),'RESTORE')).resolves.toMatchObject({status:413});
   });
 });
 
@@ -61,4 +62,41 @@ test('Backlog can reopen completed tasks without a project through its state act
   expect(view().completedTasks.some((task:any)=>task.id===id)).toBe(false);
   expect(view().tasks.some((task:any)=>task.id===id)).toBe(true);
   expect(getTask(id)).toMatchObject({state:'open',completed_at:null,project_ids:[]});
+});
+
+test('direct Project renames guard stale drafts and allow an identical rename',async()=>{
+  const {createProject,renameProject,getProject}=await import('../../src/lib/server/repository');
+  const {actions}=await import('../../src/routes/projects/+page.server');
+  const id=createProject('First name');
+  renameProject(id,'Peer name');
+  const submit=(name:string)=>actions.rename({request:new Request('http://localhost/projects?/rename',{
+    method:'POST',body:new URLSearchParams({baseName:'First name',name,id:String(id)})
+  })} as any);
+  expect(await submit('My draft')).toMatchObject({status:400,data:{error:expect.stringContaining('Peer name')}});
+  expect(getProject(id)?.name).toBe('Peer name');
+  expect(await submit('Peer name')).toEqual({success:true});
+});
+
+test.each(['edit','schedule','plan','state','deleteTask'] as const)('web %s accepts only the intended Task key',async(action)=>{
+  const id=createTask({title:'Keyed'}),other=createTask({title:'Untouched'});
+  const cookies={get:()=>'1'};
+  const {tasks}=await (backlogLoad as any)({cookies,url:new URL('http://localhost/backlog')});
+  const key=(target:number)=>tasks.find((t:{id:number})=>t.id===target).key;
+  const submit=(taskKey:string)=>(backlogActions[action] as any)({cookies,request:new Request('http://localhost/backlog?/'+action,{
+    method:'POST',body:new URLSearchParams({id:String(id),taskId:String(id),taskKey,title:'New',assigneeId:'1',state:'completed'}),
+  })});
+  await expect(submit(key(other))).resolves.toMatchObject({status:400});
+  expect(getTask(id)).toMatchObject({title:'Keyed',state:'open',start_date:null});
+  await expect(submit(key(id))).resolves.toMatchObject({success:true});
+});
+
+test('a Project form with two targets cannot delete either one', async()=>{
+  const {createProject,getProject}=await import('../../src/lib/server/repository');
+  const {actions}=await import('../../src/routes/projects/+page.server');
+  const ids=[createProject('Left'),createProject('Right')];
+  const body=new FormData();
+  for(const id of ids) body.append('id',String(id));
+  const request=new Request('http://localhost/projects?/delete',{method:'POST',body});
+  expect(await actions.delete({request} as any)).toMatchObject({status:400});
+  expect(ids.map(id=>getProject(id)?.name)).toEqual(['Left','Right']);
 });

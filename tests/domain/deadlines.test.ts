@@ -48,3 +48,14 @@ describe('start-by forecasts',()=>{
     expect(forecastDeadlines(tasks,[],'2026-08-05',480,2)).toEqual([]);
   });
 });
+
+test('unrepresentable dates stay in the warnings without implying missing capacity',()=>{
+  const tasks=Array.from({length:191},(_,i)=>task(i+1,{due_at:i===0?'2027-01-01':null,remaining_effort_minutes:525600}));
+  const edges=tasks.slice(1).map(t=>hard(1,t.id));
+  expect(forecastDeadlines(tasks,edges,'2026-12-17',1,2)[0]).toMatchObject({startBy:null,workDays:191*525600});
+});
+
+test.each([1,1440])('daily capacity %i computes supported dates',capacity=>{
+  const [warning]=forecastDeadlines([task(1,{due_at:'2026-08-06',remaining_effort_minutes:capacity})],[],'2026-08-05',capacity,0);
+  expect(warning).toMatchObject({workDays:1,startBy:'2026-08-05'});
+});

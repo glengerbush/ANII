@@ -1,7 +1,7 @@
 import {afterEach,beforeEach,expect,test,vi} from 'vitest';
 import {createDatabase} from '../../src/lib/server/db';
 import {acceptAiProposal,saveAiResult,validateChangeSet} from '../../src/lib/server/ai-proposals';
-import {addDependency,createProfile,createProject,createTask,getDependencies,getNow,getTask,listProjects,recordMessage,today,updateTask} from '../../src/lib/server/repository';
+import {assignTask,removeFromPlan,addDependency,renameProject,renameProfile,createProfile,createProject,createTask,getDependencies,getNow,getTask,listProjects,recordMessage,setTaskState,setProjectCompleted,today,updateTask} from '../../src/lib/server/repository';
 import {runLookup} from '../../src/lib/server/ai-tools';
 import {captureAgent} from '../../src/lib/server/capture-agent';
 import {chatEvents,chatResponse} from '../fixtures/ai/stream';
@@ -100,4 +100,70 @@ test('clients must support the full review before accepting a new proposal',()=>
   expect(listProjects(db)).toEqual([]);
   acceptAiProposal(id,db,1,3);
   expect(listProjects(db).map(p=>p.name)).toEqual(['Reviewed project']);
+});
+
+test('AI rechecks completed Projects while preserving existing labels',()=>{
+  const project=createProject('Work',db), task=createTask({title:'Old',projectId:project},db);
+  const plan={tasks:[{ref:'new',title:'Draft',projectIds:[project]}]};
+  const id=propose(plan);
+  setProjectCompleted(project,true,db);
+  expect(()=>acceptAiProposal(id,db,1,3)).toThrow(/reopen/i);
+  expect(()=>propose(plan)).toThrow(/reopen/i);
+  acceptAiProposal(propose({updates:[{id:task,changes:{title:'Edited',projectIds:[project]}}]}),db,1,3);
+  expect(getTask(task,db)).toMatchObject({title:'Edited',project_ids:[project]});
+  setProjectCompleted(project,false,db);
+  expect(acceptAiProposal(id,db,1,3)).toMatchObject({new:expect.any(Number)});
+});
+
+test.each(['prerequisite','project','profile'])('a renamed %s requires a new review before approval',kind=>{
+  const task=createTask({title:'Ship'},db), prerequisite=createTask({title:'Check address'},db);
+  const project=createProject('Work',db),person=createProfile('Pat',db);
+  const id=propose({tasks:[{ref:'new',title:'Payroll',projectIds:[project],schedule:{startDate:today(db),assigneeId:person}}],
+    dependencies:[{task,prerequisite}]});
+  if(kind==='prerequisite')updateTask(prerequisite,{title:'Revised'},db);
+  if(kind==='project')renameProject(project,'Revised',db);
+  if(kind==='profile')renameProfile(person,'Revised',db);
+  expect(()=>acceptAiProposal(id,db,1,3)).toThrow(/changed since/);
+  const pending=db.prepare("SELECT payload FROM ai_proposals WHERE id=? AND status='pending'").pluck().get(id) as string;
+  const {review,reviewToken}=JSON.parse(pending);
+  expect(JSON.stringify(review)).toContain('Revised');
+  expect(()=>acceptAiProposal(id,db,1,3)).toThrow(/review/i);
+  expect(getDependencies(task,db).prerequisites).toHaveLength(0);
+  expect(db.prepare("SELECT count(*) FROM tasks WHERE title='Payroll'").pluck().get()).toBe(0);
+  expect(acceptAiProposal(id,db,1,3,reviewToken)).toMatchObject({new:expect.any(Number)});
+});
+
+test.each(['completed','open'] as const)('a stale Capture proposal cannot repeat %s after an intervening state cycle', state => {
+  const task = createTask({ title: 'Review report' }, db);
+  const peer = createProfile('Peer', db);
+  const original = state === 'open' ? 'completed' : 'open';
+  if (original === 'completed') setTaskState(task, original, db, 1);
+  const proposal = propose({updates:[{id:task,changes:{state}}]});
+  setTaskState(task, state, db, peer);
+  setTaskState(task, original, db, peer);
+  const history = () => db.prepare('SELECT * FROM task_completions WHERE task_id=?').all(task);
+  const before = history();
+  expect(() => acceptAiProposal(proposal, db, 1)).toThrow(/changed since/);
+  expect(getTask(task,db)?.state).toBe(original);
+  expect(history()).toEqual(before);
+  const payload = db.prepare('SELECT payload FROM ai_proposals WHERE id=?').pluck().get(proposal) as string;
+  acceptAiProposal(proposal, db, 1, 3, JSON.parse(payload).reviewToken);
+  expect(getTask(task,db)?.state).toBe(state);
+});
+
+test.each([true, false])('Capture rechecks an intervening dismissal for a recipient, Everyone %s', everyone => {
+  const task = createTask({ title: 'Pack' }, db);
+  const peer = createProfile('Taylor', db);
+  const day = today(db);
+  assignTask(task, null, day, db);
+  const schedule = { startDate: day, assigneeId: everyone ? null : peer };
+  const proposal = propose({updates: [{id: task, changes: {schedule}}]});
+  removeFromPlan(task, day, db, peer);
+  expect(() => acceptAiProposal(proposal, db, 1)).toThrow(/changed since/);
+  expect(getNow(day, db, peer)).toEqual([]);
+  const payload = db.prepare('SELECT payload FROM ai_proposals WHERE id=?').pluck().get(proposal) as string;
+  const {review, reviewToken} = JSON.parse(payload);
+  expect(JSON.stringify(review)).toMatch(/Taylor.*hid/);
+  acceptAiProposal(proposal, db, 1, 3, reviewToken);
+  expect(getNow(day, db, peer)).toMatchObject([{id:task}]);
 });

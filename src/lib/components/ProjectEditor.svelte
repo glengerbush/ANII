@@ -1,19 +1,62 @@
-<script lang="ts">
-  import ConfirmDialog from './ConfirmDialog.svelte';
-  import PencilIcon from './PencilIcon.svelte';
-  let {project,renameAction='?/rename',deleteAction='?/delete'}:{project:{id:number;name:string};renameAction?:string;deleteAction?:string}=$props();
-  let editing=$state(false);
+<script module lang="ts">
+  import { SvelteMap } from 'svelte/reactivity';
+  export type RenameDraft={original:string;name:string;saving:boolean};
 </script>
 
-<details class="project-name-editor" bind:open={editing}>
-  <summary aria-label={`Rename ${project.name}`} title={`Rename ${project.name}`}><PencilIcon /></summary>
+<script lang="ts">
+  import { page } from '$app/state';
+  import { onMount } from 'svelte';
+  import { enhance } from '$app/forms';
+  import { getTaskSaves } from '$lib/task-save-context';
+  import ConfirmDialog from './ConfirmDialog.svelte';
+  import PencilIcon from './PencilIcon.svelte';
+  const taskSaves=getTaskSaves();
+  let {project,renameAction='?/rename',deleteAction='?/delete',drafts=new SvelteMap(),onrestore}:{
+    project:{id:number;key?:string;name:string;stateVersion?:number};renameAction?:string;deleteAction?:string;
+    drafts?:SvelteMap<string|number,RenameDraft>;onrestore?:()=>void;
+  }=$props();
+  // A sync can assign a permanent numeric ID or move a card between lists.
+  // A server-rendered card may have opened before its public key arrived.
+  const identity=$derived(drafts.has(project.id)?project.id:project.key??project.id);
+  const draft=$derived(drafts.get(identity));
+  const saving=$derived(draft?.saving??false);
+  const baseName=$derived(draft?.original??project.name);
+  onMount(()=>{if(draft)onrestore?.();});
+  function toggle(event:Event & {currentTarget:HTMLDetailsElement}){
+    if(!event.currentTarget.isConnected)return;
+    if(event.currentTarget.open){
+      if(!draft)drafts.set(identity,{original:project.name,name:project.name,saving:false});
+    }else if(!saving)drafts.delete(identity);
+  }
+</script>
+
+<details class="project-name-editor" open={!!draft} ontoggle={toggle}>
+  <summary aria-label={`Rename ${project.name}`} title={`Rename ${project.name}`} onclick={(event)=>{if(saving)event.preventDefault();}}><PencilIcon /></summary>
   <div class="project-name-panel">
-    <form method="POST" action={renameAction} class="project-rename-form">
+    <form method="POST" aria-busy={saving} data-flush-task-saves use:enhance={async({cancel,formElement})=>{
+      if(saving||!draft){cancel();return;}
+      const key=identity, submitted=draft;
+      drafts.set(key,{...submitted,saving:true});
+      if(taskSaves.pending && (!await taskSaves.flush() || !formElement.isConnected)){
+        cancel();drafts.set(key,submitted);return;
+      }
+      return async({result,update})=>{
+        try{await update({reset:false});}
+        finally{
+          if(result.type==='success')drafts.delete(key);
+          else drafts.set(key,submitted);
+        }
+      };
+    }} action={renameAction} class="project-rename-form">
+      <input type="hidden" name="planId" value={page.data.planId}>
       <input type="hidden" name="id" value={project.id}>
-      <label for={`project-name-${project.id}`}>Project name<input id={`project-name-${project.id}`} name="name" value={project.name} required maxlength="120"></label>
-      <div class="actions"><button type="button" class="secondary" onclick={()=>editing=false}>Cancel</button><button>Save name</button></div>
+      <input type="hidden" name="baseName" value={baseName}>
+      {#key !!draft}
+      <label for={`project-name-${project.id}`}>Project name<input id={`project-name-${project.id}`} name="name" readonly={saving} value={draft?.name??baseName} oninput={event=>{if(draft)drafts.set(identity,{...draft,name:event.currentTarget.value});}} required maxlength="120"></label>
+      {/key}
+      <div class="actions"><button type="button" class="secondary" disabled={saving} onclick={()=>drafts.delete(identity)}>Cancel</button><button disabled={saving}>Save name</button></div>
     </form>
-    <ConfirmDialog action={deleteAction} id={project.id} dialogKey={`project-${project.id}`} label={`Delete ${project.name}`} description="Tasks remain in the backlog. This removes only the project label." />
+    <ConfirmDialog baseName={project.name} stateVersion={project.stateVersion??0} action={deleteAction} id={project.id} dialogKey={`project-${project.id}`} label={`Delete ${project.name}`} description="Tasks remain in the backlog. This removes only the project label." />
   </div>
 </details>
 

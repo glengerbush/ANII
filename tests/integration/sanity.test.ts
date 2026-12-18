@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { createDatabase, database } from '../../src/lib/server/db';
 import { actions } from '../../src/routes/now/+page.server';
 import { sanityCheck } from '../../src/lib/server/ai';
-import { addDependency, addToPlan, applySanityChoice, buildSanityContext, createProfile, createTask, getDueOutsidePlan, getTask, getNow, setTaskState, updateTask } from '../../src/lib/server/repository';
+import { addDependency, addToPlan, removeFromPlan, applySanityChoice, buildSanityContext, createProfile, createTask, getDueOutsidePlan, getTask, getNow, setTaskState, updateTask } from '../../src/lib/server/repository';
 
 const date='2026-08-05';
 const open:Array<ReturnType<typeof createDatabase>>=[];
@@ -47,16 +47,20 @@ describe('due tasks outside Now',()=>{
     expect(buildSanityContext(date,fresh())).toMatchObject({tasks:[],dueOutsidePlan:[],prerequisiteChains:[]});
   });
 
-  test('Add preserves Focus and task state, shares assigned work, and records one decision',()=>{
+  test('Add protects another owner until dismissal and preserves Focus',()=>{
     const db=fresh();const other=createProfile('Other',db);
     const focus=[1,2,3].map(n=>createTask({title:`Focus ${n}`},db));
     for(const id of focus)addToPlan(id,date,'focus',db);
     const due=createTask({title:'Blocked deadline',dueAt:date},db),pre=createTask({title:'Blocker'},db);
     addDependency(due,pre,db);addToPlan(due,date,'focus',db,other);
+    expect(()=>applySanityChoice(due,'Add',date,db)).toThrow(/queue/i);
+    expect(getTask(due,db)?.assignee_id).toBe(other);
+    expect(getNow(date,db,other)).toMatchObject([{id:due,section:'focus'}]);
+    removeFromPlan(due,date,db,other);
     applySanityChoice(due,'Add',date,db);
     expect(getNow(date,db).filter(t=>t.section==='focus').map(t=>t.id)).toEqual(focus);
     expect(getNow(date,db).find(t=>t.id===due)).toMatchObject({section:'also',state:'open',blocked:1});
-    expect(getNow(date,db,other)).toMatchObject([{id:due,section:'focus'}]);
+    expect(getNow(date,db,other)).toEqual([]);
     expect(getTask(due,db)?.assignee_id).toBeNull();
     expect(getTask(due,db)?.due_at).toBe(date);
     expect(()=>applySanityChoice(due,'Add',date,db)).toThrow(/already/);
@@ -82,9 +86,13 @@ function routeFixture(){
   const profile=createProfile('Route profile');
   return {profile,cookies:{get:()=>String(profile)}};
 }
-function concernRequest(taskId:number,profile:number,planDate=date){
+function concernRequest(taskId:number,profile:number,planDate=date,origin?:{planId:string;actorKey:string;planRevision:number;tasks:Record<number,{taskKey:string;taskRevision:number}>}){
   const body=new FormData();body.set('taskId',String(taskId));body.set('choice','Add');
   body.set('profileId',String(profile));body.set('planDate',planDate);
+  if(origin){
+    const {tasks,...stamp}=origin;
+    for(const [key,value] of Object.entries({...stamp,...tasks[taskId]}))body.set(key,String(value));
+  }
   return new Request('http://localhost/now?/concern',{method:'POST',body});
 }
 
@@ -96,7 +104,7 @@ describe('sanity check actions',()=>{
     const result=await (actions.sanity as any)({cookies,request:new Request('http://localhost/now?/sanity',{method:'POST',body:new URLSearchParams({profileId:String(profile)})})});
     expect(result.offline).toBe(true);expect(result.dueTasks.map((t:any)=>t.id)).toEqual(ids);
     expect(getNow(date,undefined,profile)).toEqual([]);
-    const added=await (actions.concern as any)({cookies,request:concernRequest(ids[0],profile)});
+    const added=await (actions.concern as any)({cookies,request:concernRequest(ids[0],profile,date,result.origin)});
     expect(added.dueTasks.map((t:any)=>t.id)).toEqual(ids.slice(1));
     expect(getNow(date,undefined,profile)).toMatchObject([{id:ids[0],section:'also'}]);
   });

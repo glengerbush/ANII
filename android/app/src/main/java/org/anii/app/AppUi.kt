@@ -29,7 +29,7 @@ private val titles = mapOf("now" to "Now", "backlog" to "Backlog", "projects" to
     if (model.server.isEmpty()) { ConnectionScreen(model, false) {}; return }
     var connectionEditor by rememberSaveable { mutableStateOf(false) }
     var profileMenu by remember { mutableStateOf(false) }
-    var adding by rememberSaveable { mutableStateOf(false) }
+    var draft by rememberSaveable { mutableStateOf<CreationDraft?>(null) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
@@ -60,20 +60,22 @@ private val titles = mapOf("now" to "Now", "backlog" to "Backlog", "projects" to
             tabs.forEachIndexed { i, root -> NavigationBarItem(modifier = Modifier.testTag("tab-$root"), selected = model.screen == root, onClick = { model.navigate(root, if (root == "completed") "mode=all" else "") }, enabled = !model.busy,
                 icon = { Icon(icons[i], titles[root]) }, label = { Text(titles[root]!!, maxLines = 1) }) }
         } },
-        floatingActionButton = { if (model.screen in listOf("now", "backlog", "projects", "project")) FloatingActionButton(onClick = { adding = true }) { Icon(Icons.Outlined.Add, if (model.screen == "projects") "New project" else "New task") } },
+        floatingActionButton = { if (model.screen in listOf("now", "backlog", "projects") ||
+            (model.screen == "project" && snapshot?.data?.optJSONObject("project")?.text("state") == "active")) FloatingActionButton(onClick = { if (!model.busy && snapshot != null) draft = CreationDraft.open(snapshot, model.screen) }) { Icon(Icons.Outlined.Add, if (model.screen == "projects") "New project" else "New task") } },
         snackbarHost = { SnackbarHost(snackbar) }
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
             if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(snapshot?.let { "Planning as ${it.profileName}" } ?: model.server, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                SyncStatus(model)
                 IconButton(onClick = model::refresh, enabled = !model.busy) { Icon(Icons.Outlined.Refresh, "Refresh") }
             }
             if (model.error.isNotBlank()) ErrorBanner(model.error) { model.refresh() }
             if (snapshot == null && !model.busy && model.screen != "settings") {
                 Column(Modifier.padding(24.dp)) { Text("Your server couldn’t be reached. Your saved address is retained."); TextButton(onClick = { connectionEditor = true }) { Text("Edit server URL") } }
             }
-            states.SaveableStateProvider("${model.screen}:${model.query}:${model.profileId}") {
+            states.SaveableStateProvider("${model.server}:${snapshot?.planId}:${model.screen}:${model.query}:${snapshot?.actorKey}:${model.profileId}") {
                 when (model.screen) {
                     "settings" -> SettingsScreen(model) { connectionEditor = true }
                     "projects" -> if (snapshot != null) ProjectsScreen(model, snapshot)
@@ -86,14 +88,32 @@ private val titles = mapOf("now" to "Now", "backlog" to "Backlog", "projects" to
         }
     }
     }
-    if (adding || model.sharedText.isNotEmpty()) {
-        val project = model.screen == "projects" && model.sharedText.isEmpty()
-        TextEntryDialog(if (project) "New project" else "New task", model.sharedText, model.busy,
-            close = { adding = false; model.sharedText = "" }, save = { title ->
-                val done = { adding = false; model.sharedText = "" }
-                if (project) model.act("create", mapOf("name" to title)) { done() }
-                else model.changeTask(TaskChange.create(title, if (model.sharedText.isNotEmpty()) TaskLocation.Backlog else model.taskLocation ?: TaskLocation.Backlog), done)
-            })
+    LaunchedEffect(model.sharedText, snapshot?.planId, draft) {
+        if (draft == null && model.sharedText.isNotEmpty() && snapshot != null) {
+            draft = CreationDraft.open(snapshot, "backlog", model.sharedText)
+            model.sharedText = ""
+        }
+    }
+    draft?.let { original ->
+        val current = snapshot?.data?.optJSONObject("project")
+        val changedPlan = snapshot != null && original.plan != snapshot.planId
+        val changedProfile = snapshot != null && original.profile != snapshot.profileId
+        val destination = original.destination(current?.optInt("id"), current?.text("key"), current?.text("state"))
+        val displaced = original.screen == "project" && destination == TaskLocation.Backlog
+        val close = { draft = null }
+        val notice = listOfNotNull(
+            if (changedPlan) "The plan changed. Copy your draft before closing." else null,
+            if (displaced) "The original project is no longer available. You can save this task in Backlog." else null,
+            if (changedProfile) "The profile changed to ${snapshot.profileName}." else null,
+            model.error.takeIf { it.isNotBlank() }
+        ).joinToString("\n")
+        TextEntryDialog(if (original.screen == "projects") "New project" else "New task", original.text,
+            model.busy, close, notice, !changedPlan && snapshot != null,
+            (if (displaced) "Save to Backlog" else "Save") + (if (changedProfile) " as ${snapshot.profileName}" else "")
+        ) { title ->
+            if (original.screen == "projects") model.act("create", mapOf("name" to title), "projects", "") { close() }
+            else model.changeTask(null, TaskChange.create(title, destination), close)
+        }
     }
     if (connectionEditor) ModalBottomSheet(onDismissRequest = { if (!model.busy) connectionEditor = false }) { ConnectionScreen(model, true) { connectionEditor = false } }
 }
@@ -113,7 +133,7 @@ private val titles = mapOf("now" to "Now", "backlog" to "Backlog", "projects" to
         Spacer(Modifier.height(if (editing) 4.dp else 64.dp))
         Icon(AppIcons.Bolt, null, Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
         Text(if (editing) "Your server" else "Welcome to ANII", style = MaterialTheme.typography.headlineLarge)
-        Text("Connect to your ANII server. This device remembers the address so you can get straight to your tasks next time.", style = MaterialTheme.typography.bodyLarge)
+        Text("Connect to your ANII server. This device remembers the address and stores shared plans for offline access.", style = MaterialTheme.typography.bodyLarge)
         OutlinedTextField(url, { url = it }, label = { Text("Server URL") }, placeholder = { Text("https://anii.example.com") }, singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), enabled = !model.busy)
         if (model.error.isNotBlank()) Text(model.error, color = MaterialTheme.colorScheme.error)
         Button(onClick = { model.connect(url, done) }, enabled = !model.busy && url.isNotBlank(), modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) { Text(if (model.busy) "Connecting…" else if (editing) "Save server" else "Connect") }
@@ -122,8 +142,13 @@ private val titles = mapOf("now" to "Now", "backlog" to "Backlog", "projects" to
     }
 }
 
-@Composable fun TextEntryDialog(title: String, initial: String = "", busy: Boolean, close: () -> Unit, save: (String) -> Unit) {
+@Composable fun TextEntryDialog(title: String, initial: String = "", busy: Boolean, close: () -> Unit, notice: String = "", canSave: Boolean = true, saveLabel: String = "Save", save: (String) -> Unit) {
     var value by rememberSaveable { mutableStateOf(initial) }
-    AlertDialog(onDismissRequest = { if (!busy) close() }, title = { Text(title) }, text = { OutlinedTextField(value, { value = it }, label = { Text("Title") }, modifier = Modifier.fillMaxWidth(), maxLines = 5, enabled = !busy) },
-        confirmButton = { TextButton(onClick = { save(value.trim()) }, enabled = !busy && value.isNotBlank()) { Text("Save") } }, dismissButton = { TextButton(onClick = close, enabled = !busy) { Text("Cancel") } })
+    AlertDialog(onDismissRequest = { if (!busy) close() }, title = { Text(title) }, text = {
+        Column {
+            if (notice.isNotBlank()) Text(notice, color = MaterialTheme.colorScheme.error)
+            OutlinedTextField(value, { value = it }, label = { Text("Title") }, modifier = Modifier.fillMaxWidth(), maxLines = 5, enabled = !busy)
+        }
+    },
+        confirmButton = { TextButton(onClick = { save(value.trim()) }, enabled = canSave && !busy && value.isNotBlank()) { Text(saveLabel) } }, dismissButton = { TextButton(onClick = close, enabled = !busy) { Text("Cancel") } })
 }

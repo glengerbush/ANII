@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
 import { actions, load } from '../../src/routes/projects/[id]/+page.server';
 import { database } from '../../src/lib/server/db';
-import { addToPlan, createProfile, createProject, createTask, today, getNow } from '../../src/lib/server/repository';
+import { scheduleTask, addToPlan, createProfile, createProject, createTask, today, getNow } from '../../src/lib/server/repository';
 
 test('project tasks toggle Now for the selected profile and remain in the project',async()=>{
   const profile=createProfile(`Project plan ${crypto.randomUUID()}`);
@@ -24,6 +24,8 @@ test('project tasks toggle Now for the selected profile and remain in the projec
     await expect(submit('true','2000-01-01')).resolves.toMatchObject({status:400});
     await expect(submit('true',date,otherProfile)).resolves.toMatchObject({status:400});
     expect(view().plannedTaskIds).toEqual([]);
+    await expect(submit('true')).resolves.toMatchObject({status:400,data:{error:expect.stringMatching(/queue/i)}});
+    scheduleTask(task,date,null);
     await expect(submit('true')).resolves.toMatchObject({success:true,plannedTaskId:task});
     expect(view().plannedTaskIds).toEqual([task]);
     await expect(submit('false',date,profile,true)).rejects.toMatchObject({status:303,location:`/projects/${project}`});

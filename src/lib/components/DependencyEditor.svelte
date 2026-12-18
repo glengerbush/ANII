@@ -1,17 +1,21 @@
 <script lang="ts">
-  import { deserialize } from '$app/forms';
+  import { composingText } from '$lib/keyboard';
+  import { planForms } from '$lib/plan-form';
+  import { submitChange } from '$lib/save-receipt';
   import { refreshTask } from '$lib/task-scroll';
   import { tick, untrack } from 'svelte';
+  import type { TaskSaveGroup } from '$lib/task-autosave';
   import TrashIcon from './TrashIcon.svelte';
+  const planForm = planForms();
 
   type Candidate={id:number;title:string;state:string};
   type Row={key:number;id:number|null;query:string;expanded:boolean;active:number;busy:boolean;error:string};
-  let {taskId,allTasks,prerequisites=[],dependents=[],actionQuery=''}:{taskId:number;allTasks:Candidate[];prerequisites:any[];dependents:any[];actionQuery?:string}=$props();
+  let {trackRelationship,taskId,taskKey,allTasks,prerequisites=[],dependents=[],actionQuery=''}:{trackRelationship:TaskSaveGroup['track'];taskId:number;taskKey:string;allTasks:Candidate[];prerequisites:any[];dependents:any[];actionQuery?:string}=$props();
   let nextKey=0;
   function row(id:number|null,query=''):Row{return {key:nextKey++,id,query,expanded:false,active:0,busy:false,error:''};}
   // This component mounts when the editor opens; row drafts persist until it closes.
   let rows=$state<Row[]>(untrack(()=>prerequisites.map(dep=>row(dep.prerequisite_task_id,dep.title))));
-  let feedback=$state('');
+  let feedback=$state(''),refreshNotice=$state('');
   let candidates=$derived.by(()=>{
     const existing=prerequisites.filter(dep=>!allTasks.some(task=>task.id===dep.prerequisite_task_id)).map(dep=>({id:dep.prerequisite_task_id,title:dep.title,state:dep.state}));
     return [...allTasks,...existing].filter(task=>task.id!==taskId);
@@ -22,35 +26,40 @@
   }
   function inputId(entry:Row){return `dependency-${taskId}-${entry.key}`;}
   async function addRow(){const entry=row(null);rows.push(entry);await tick();document.getElementById(inputId(entry))?.focus();}
-  async function post(entry:Row,action:string,data:FormData){
-    entry.busy=true;entry.error='';feedback='Saving dependency…';
+  async function post(entry:Row,action:string,data:FormData,refresh:()=>Promise<void>){
+    entry.busy=true;entry.error='';feedback='Saving dependency…';refreshNotice='';
     try{
-      const response=await fetch(`${action}${actionQuery?`&${actionQuery}`:''}`,{method:'POST',body:data,headers:{'x-sveltekit-action':'true'}});
-      const result=deserialize(await response.text());
-      if(result.type!=='success'){entry.error=result.type==='failure'?String(result.data?.error):'Could not update this dependency. Try again.';feedback='';return false;}
-      return true;
-    }catch{entry.error='Could not confirm this dependency was saved. Reopen the task before trying again.';feedback='';return false;}
-    finally{entry.busy=false;}
+      await trackRelationship(submitChange(`${action}${actionQuery?`&${actionQuery}`:''}`,data,refresh).then(result=>{
+        if(result.saved && result.error)refreshNotice=result.error;
+        if(!result.saved){entry.error=result.error;feedback='';}
+        return result.saved&&!result.error;
+      }));
+    }finally{entry.busy=false;}
   }
   async function choose(entry:Row,task:Candidate){
     if(entry.busy)return;
     if(task.id===entry.id){entry.query=task.title;entry.expanded=false;return;}
-    const data=new FormData();data.set('taskId',String(taskId));data.set('prerequisiteId',String(task.id));
+    const data=planForm(taskKey);data.set('taskId',String(taskId));data.set('prerequisiteId',String(task.id));
     if(entry.id!==null)data.set('previousPrerequisiteId',String(entry.id));
-    if(!await post(entry,'?/dependency',data))return;
-    entry.id=task.id;entry.query=task.title;entry.expanded=false;feedback='Dependency saved.';
-    await refreshTask(taskId);document.getElementById(inputId(entry))?.focus({preventScroll:true});entry.expanded=false;
+    await post(entry,'?/dependency',data,async()=>{
+      entry.id=task.id;entry.query=task.title;entry.expanded=false;feedback='Dependency saved.';
+      await refreshTask(taskId);
+      entry.busy=false;await tick();
+      document.getElementById(inputId(entry))?.focus({preventScroll:true});entry.expanded=false;
+    });
   }
   async function remove(entry:Row){
-    if(entry.id!==null){
-      const data=new FormData();data.set('taskId',String(taskId));data.set('prerequisiteId',String(entry.id));
-      if(!await post(entry,'?/removeDependency',data))return;
-    }
-    rows=rows.filter(item=>item.key!==entry.key);feedback='Dependency removed.';
-    await refreshTask(taskId);await tick();document.getElementById(`add-dependency-${taskId}`)?.focus({preventScroll:true});
+    if(entry.busy)return;
+    function removeRow(){rows=rows.filter(item=>item.key!==entry.key);feedback='Dependency removed.';}
+    async function focusAdd(){await tick();document.getElementById(`add-dependency-${taskId}`)?.focus({preventScroll:true});}
+    if(entry.id===null){removeRow();await focusAdd();return;}
+    const data=planForm(taskKey);data.set('taskId',String(taskId));data.set('prerequisiteId',String(entry.id));
+    await post(entry,'?/removeDependency',data,async()=>{
+      removeRow();await refreshTask(taskId);await focusAdd();
+    });
   }
   function keydown(event:KeyboardEvent,entry:Row){
-    if(event.isComposing)return;
+    if(composingText(event))return;
     const matches=options(entry);
     if(event.key==='Escape'){event.preventDefault();entry.expanded=false;entry.query=candidates.find(task=>task.id===entry.id)?.title??'';return;}
     if(event.key==='ArrowDown'||event.key==='ArrowUp'){event.preventDefault();entry.expanded=true;entry.active=matches.length?(entry.active+(event.key==='ArrowDown'?1:-1)+matches.length)%matches.length:0;return;}
@@ -76,6 +85,7 @@
     </div>
   {/each}
   <button id={`add-dependency-${taskId}`} type="button" class="secondary add-dependency" onclick={addRow}>Add dependency</button>
+  {#if refreshNotice}<p class="notice" role="alert">{refreshNotice}</p>{/if}
   <span class="sr-only" role="status">{feedback}</span>
   {#if dependents.length}<div class="dependents"><h4>Required by</h4><ul>{#each dependents as dependent (dependent.task_id)}<li>{dependent.title}</li>{/each}</ul></div>{/if}
 </section>

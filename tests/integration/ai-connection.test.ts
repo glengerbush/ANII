@@ -74,3 +74,31 @@ test('saved timeout controls generation and invalid values do not alter preferen
     await vi.advanceTimersByTimeAsync(30_000);await result;
   }finally{database.sqlite.prepare("DELETE FROM settings WHERE key='ai_timeout_seconds'").run();}
 });
+
+test.each([true, false])('concurrent AI saves preserve a verified pair (model finishes last %s)', async modelLast => {
+  const before = getSettings();
+  const { saveSettings } = await import('../../src/lib/server/repository');
+  const save = (fields: Record<string,string>) => (settingsActions.save as any)({
+    request: new Request('http://localhost/settings?/save', { method: 'POST', body: new URLSearchParams(fields) }),
+  });
+  const a = 'http://a.example', b = 'http://b.example';
+  let release!: () => void, entered!: () => void;
+  const paused = new Promise<void>(ok => { release = ok; });
+  const checking = new Promise<void>(ok => { entered = ok; });
+  try {
+    saveSettings({ai_url:a, model:'original'});
+    vi.stubGlobal('fetch', async (url:string) => {
+      const first = url.startsWith(a);
+      if (first === modelLast) { entered(); await paused; }
+      return Response.json({data:[{id:first ? 'onlyA' : 'onlyB'}]});
+    });
+    const model = {model:'onlyA'}, server = {aiUrl:b,model:'onlyB'};
+    const slow = save({...(modelLast ? model : server),currentPriorities:'Stale'});
+    await checking;
+    expect(await save(modelLast ? server : model)).toEqual({saved:true});
+    release();
+    expect(await slow).toMatchObject({status:400,data:{error:expect.stringContaining('changed')}});
+    expect(getSettings()).toMatchObject({ai_url:modelLast?b:a,model:modelLast?'onlyB':'onlyA',
+      current_priorities:before.current_priorities});
+  } finally { release(); saveSettings(before); }
+});
