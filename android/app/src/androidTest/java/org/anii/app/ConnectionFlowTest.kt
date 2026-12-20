@@ -62,6 +62,39 @@ class ConnectionFlowTest {
         ui.onNodeWithText("Discard").performClick()
         ui.waitUntil(10_000) { ui.onAllNodesWithText("Start date: Not set").fetchSemanticsNodes().isEmpty() }
     }
+    @Test fun canStartTypingBeforeThePlanIsReady() {
+        val prefs = context.getSharedPreferences("connection", 0)
+        val previous = prefs.getString("server", null)
+        val profile = prefs.getInt("profile", 0)
+        val body = kotlinx.coroutines.runBlocking {
+            ApiClient("http://10.0.2.2:5197", 1).read("now").raw.toString().toByteArray()
+        }
+        // Hold the initial read until the user has already entered the title.
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { listener ->
+            listener.soTimeout = 10000
+            prefs.edit().putString("server", "http://127.0.0.1:${listener.localPort}").putInt("profile", 1).commit()
+            try {
+                ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java)).use {
+                    listener.accept().use { client ->
+                        client.soTimeout = 10000
+                        val request = client.getInputStream().bufferedReader()
+                        while (!request.readLine().isNullOrBlank()) Unit
+                        ui.onNodeWithContentDescription("New task").performClick()
+                        ui.onNodeWithText("Title").performTextInput("Buy oranges")
+                        ui.onNodeWithText("Save").assertIsNotEnabled()
+                        val header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                        client.getOutputStream().write(header.toByteArray() + body)
+                    }
+                    listener.close()
+                    ui.waitUntil(10000) { runCatching { ui.onNodeWithText("Save").assertIsEnabled() }.isSuccess }
+                    ui.onNodeWithText("Buy oranges").assertIsDisplayed()
+                }
+            } finally {
+                prefs.edit().putString("server", previous).putInt("profile", profile).commit()
+            }
+        }
+    }
+
     @Test fun calendarRetainsSelectedDayAcrossModes() {
         val server = "http://10.0.2.2:5197"
         context.getSharedPreferences("connection", Context.MODE_PRIVATE).edit().putString("server", server).putInt("profile", 1).commit()
@@ -386,7 +419,7 @@ class ConnectionFlowTest {
             waitFor(task)
             ui.onNode(hasText(task) and hasAnyAncestor(hasTestTag("schedule-results"))).performClick()
             ui.waitUntil(15_000) { ui.onAllNodesWithText("Search tasks").fetchSemanticsNodes().isEmpty() }
-            ui.onNodeWithTag("tab-now").performClick()
+            ui.onNodeWithTag("tab-now").assertIsEnabled().performClick().assertIsSelected()
             scrollToText(task)
             // The Calendar save banner can still cover the last row on a compact screen.
             waitForSnackbar()

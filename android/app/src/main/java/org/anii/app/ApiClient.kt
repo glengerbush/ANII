@@ -23,8 +23,8 @@ data class Snapshot(val raw: JSONObject) {
     val planId = raw.text("planId")
     val actorKey = raw.getJSONObject("activeProfile").text("key")
     val origin = PlanOrigin(planId, actorKey, profileId, date, raw.optLong("planRevision", -1))
-    val tasks get() = data.rows("tasks").map(::Task)
-    val completedTasks get() = data.rows("completedTasks").map(::Task)
+    val tasks by lazy { data.rows("tasks").map(::Task) }
+    val completedTasks by lazy { data.rows("completedTasks").map(::Task) }
     val availableTasks get() = data.rows("allTasks").map(::Task)
     val calendarCandidates get() = data.rows("searchTasks").map(::Task)
     fun taskDetails(id: Int) = TaskDetails(data.optJSONObject("taskMeta")?.optJSONObject(id.toString()))

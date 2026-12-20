@@ -36,17 +36,13 @@ export function snapshot(state: Replica, day: string, view: string, q: Row = {},
   const { tasks, projects, members, blocked, details } = taskReads(plan, changed);
   const showCompleted = q.showCompleted === '1' || q.state === 'completed';
   const requested = view === 'project' ? plan.findById('projects', Number(q.id)) : undefined;
+  const projectList = () => ({
+    projects: projects.filter((p) => p.state === 'active'),
+    showCompleted,
+    completedProjects: projects.filter((p) => p.state === 'archived').sort(recentProjectsFirst),
+  });
   if (view === 'projects' || (view === 'project' && !requested))
-    return raw(
-      {
-        projects: projects.filter((p) => p.state === 'active'),
-        showCompleted,
-        completedProjects: projects
-          .filter((p) => p.state === 'archived')
-          .sort(recentProjectsFirst),
-      },
-      view === 'project' ? 'projects' : undefined,
-    );
+    return raw(projectList(), view === 'project' ? 'projects' : undefined);
   const { projectIds, projectNames, taskMeta } = details();
   const visibility = plan.visibilityFor(day);
   const placements = plan.placements(person, day, visibility);
@@ -83,11 +79,11 @@ export function snapshot(state: Replica, day: string, view: string, q: Row = {},
   });
   const lookup = new Map(allTasks.map((t) => [t.id, t]));
   const date = validDate(q.date ?? '') ? q.date : day;
-  if (view === 'calendar') {
+  const calendar = () => {
     const mode = q.view === 'week' ? 'week' : 'month',
       range = calendarRange(date, mode),
       selectedProfile = calendarProfile(q.profile, person, id => profiles.some(p => p.id === id));
-    return raw({
+    return {
       ...range,
       date: day,
       anchor: date,
@@ -103,8 +99,9 @@ export function snapshot(state: Replica, day: string, view: string, q: Row = {},
             (selectedProfile === 'all' || !t.assignee_id || t.assignee_id === Number(selectedProfile)),
         )
         .sort(scheduledOrder),
-    });
-  }
+    };
+  };
+  if (view === 'calendar') return raw(calendar());
   const plannedTaskIds = placements.filter((r) => r.queued).map((r) => r.task_id);
   const shared = {
     date: day,
@@ -151,15 +148,14 @@ export function snapshot(state: Replica, day: string, view: string, q: Row = {},
     return true;
   };
   const ordered = placements.map((r) => lookup.get(r.task_id)!);
-  if (view === 'backlog')
-    return raw({
-      ...shared,
-      filters,
-      tasks: ordered.filter((t) => matches(t) && (q.state !== 'blocked' || t.blocked)),
-      completedTasks: allTasks
-        .filter((t) => t.state === 'completed' && matches(t))
-        .sort((a, b) => String(b.completed_at).localeCompare(String(a.completed_at)) || b.id - a.id),
-    });
+  const backlog = () => ({
+    filters,
+    tasks: ordered.filter((t) => matches(t) && (q.state !== 'blocked' || t.blocked)),
+    completedTasks: allTasks
+      .filter((t) => t.state === 'completed' && matches(t))
+      .sort((a, b) => String(b.completed_at).localeCompare(String(a.completed_at)) || b.id - a.id),
+  });
+  if (view === 'backlog') return raw({ ...shared, ...backlog() });
   const history = plan
     .rows('task_completions')
     .filter((c) => c.profile_id === person && lookup.has(c.task_id))
@@ -178,16 +174,31 @@ export function snapshot(state: Replica, day: string, view: string, q: Row = {},
     });
   }
   const now = nowPlacements(placements).map(({ taskId, section, position }) => {
-    const task = lookup.get(taskId)!;
+    // Now has section-relative positions. Keep Backlog and Calendar positions intact.
+    const row = lookup.get(taskId)!;
+    const task = view === 'tabs' ? { ...row } : row;
     task.section = section;
     task.position = position;
     return task;
   });
-  return raw({
-    ...shared,
+  const nowData = {
     tasks: now,
     dueChores: choreReads(plan, day, changed, profile, person).dueChores,
     completedTasks: history.filter((t) => t.completion_day === day),
     ...nowWarnings(now, day, Number(state.preferences.daily_capacity_minutes ?? 480)),
+  };
+  if (view !== 'tabs') return raw({ ...shared, ...nowData });
+
+  // Android reads all bottom tabs in one pass. Send references into allTasks
+  // for unchanged rows so large task descriptions only cross QuickJS once.
+  const list = backlog(), grid = calendar();
+  const ids = (rows: Row[]) => rows.map(t => t.id);
+  return raw({
+    shared,
+    now: nowData,
+    backlog: { ...list, tasks: ids(list.tasks), completedTasks: ids(list.completedTasks) },
+    calendar: { ...grid, tasks: ids(grid.tasks), searchTasks: ids(grid.searchTasks) },
+    projects: projectList(),
+    chores: choreReads(plan, day, changed, profile),
   });
 }

@@ -84,7 +84,7 @@ sealed class TaskLocation {
 // A redirect may replace the screen while the creation dialog is open.
 // Save the intent alongside the title, including across activity recreation.
 data class CreationDraft(
-    val screen: String, val plan: String, val profile: Int, val projectId: Int?,
+    val screen: String, val plan: String?, val profile: Int, val projectId: Int?,
     val projectKey: String?, val text: String
 ) : java.io.Serializable {
     companion object {

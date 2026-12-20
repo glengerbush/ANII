@@ -55,17 +55,24 @@ private val titles = mapOf("now" to "Now", "backlog" to "Backlog", "projects" to
                 IconButton(onClick = { model.navigate("settings") }, enabled = !model.busy) { Icon(Icons.Outlined.Settings, "Settings") }
             }) },
         bottomBar = { if (model.screen in roots) NavigationBar {
-            val tabs = listOf("now", "backlog", "chores", "projects", "calendar")
+            val tabs = planningTabs
             val icons = listOf(AppIcons.Bolt, Icons.Outlined.List, Icons.Outlined.CheckCircle, AppIcons.Folder, Icons.Outlined.DateRange)
-            tabs.forEachIndexed { i, root -> NavigationBarItem(modifier = Modifier.testTag("tab-$root"), selected = model.screen == root, onClick = { model.navigate(root, if (root == "completed") "mode=all" else "") }, enabled = !model.busy,
+            tabs.forEachIndexed { i, root -> NavigationBarItem(modifier = Modifier.testTag("tab-$root"), selected = model.screen == root, onClick = { model.navigate(root) }, enabled = !model.busy,
                 icon = { Icon(icons[i], titles[root]) }, label = { Text(titles[root]!!, maxLines = 1) }) }
         } },
         floatingActionButton = { if (model.screen in listOf("now", "backlog", "projects") ||
-            (model.screen == "project" && snapshot?.data?.optJSONObject("project")?.text("state") == "active")) FloatingActionButton(onClick = { if (!model.busy && snapshot != null) draft = CreationDraft.open(snapshot, model.screen) }) { Icon(Icons.Outlined.Add, if (model.screen == "projects") "New project" else "New task") } },
+            (model.screen == "project" && snapshot?.data?.optJSONObject("project")?.text("state") == "active")) FloatingActionButton(onClick = {
+                if (snapshot != null && !model.busy) draft = CreationDraft.open(snapshot, model.screen)
+                else if (snapshot == null && model.screen in listOf("now", "backlog")) {
+                    draft = CreationDraft(model.screen, null, model.profileId, null, null, "")
+                }
+            }) { Icon(Icons.Outlined.Add, if (model.screen == "projects") "New project" else "New task") } },
         snackbarHost = { SnackbarHost(snackbar) }
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            Box(Modifier.fillMaxWidth().height(4.dp)) {
+                if (model.busy || model.syncing) LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(snapshot?.let { "Planning as ${it.profileName}" } ?: model.server, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                 SyncStatus(model)
@@ -89,14 +96,19 @@ private val titles = mapOf("now" to "Now", "backlog" to "Backlog", "projects" to
     }
     }
     LaunchedEffect(model.sharedText, snapshot?.planId, draft) {
-        if (draft == null && model.sharedText.isNotEmpty() && snapshot != null) {
+        // Let the user type during startup. Bind the draft to the first local
+        // plan before enabling Save, keeping the same dialog and text field.
+        val pending = draft
+        if (pending != null && pending.plan == null && snapshot != null) {
+            draft = pending.copy(plan = snapshot.planId)
+        } else if (draft == null && model.sharedText.isNotEmpty() && snapshot != null) {
             draft = CreationDraft.open(snapshot, "backlog", model.sharedText)
             model.sharedText = ""
         }
     }
     draft?.let { original ->
         val current = snapshot?.data?.optJSONObject("project")
-        val changedPlan = snapshot != null && original.plan != snapshot.planId
+        val changedPlan = snapshot != null && original.plan != null && original.plan != snapshot.planId
         val changedProfile = snapshot != null && original.profile != snapshot.profileId
         val destination = original.destination(current?.optInt("id"), current?.text("key"), current?.text("state"))
         val displaced = original.screen == "project" && destination == TaskLocation.Backlog
@@ -108,7 +120,7 @@ private val titles = mapOf("now" to "Now", "backlog" to "Backlog", "projects" to
             model.error.takeIf { it.isNotBlank() }
         ).joinToString("\n")
         TextEntryDialog(if (original.screen == "projects") "New project" else "New task", original.text,
-            model.busy, close, notice, !changedPlan && snapshot != null,
+            model.busy && snapshot != null, close, notice, original.plan != null && !changedPlan && snapshot != null,
             (if (displaced) "Save to Backlog" else "Save") + (if (changedProfile) " as ${snapshot.profileName}" else "")
         ) { title ->
             if (original.screen == "projects") model.act("create", mapOf("name" to title), "projects", "") { close() }

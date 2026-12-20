@@ -8,7 +8,8 @@ Use the server's address on your phone's network, not `localhost` (which means t
 
 ## Native UI
 
-- Now, Backlog, Chores, Projects, and Calendar use native bottom tabs. The navigation drawer also contains Completed.
+- Now, Backlog, Chores, Projects, and Calendar open immediately from the same local plan while sync runs in the background. The navigation drawer also contains Completed.
+- You can start typing a task while the app opens. Save becomes available when the plan and profile are ready. Tasks added to Now use the date at save time in the plan’s time zone, even if the app was open overnight.
 - Chores use native schedule editors with presets, custom intervals, day/month filters, assignments, and ordered rotation. Due chores appear between Focus and Queue in Now; completing clears accrued counts and rotates once. Update web and Android together for Chores support.
 - Native task sheets edit details, effort, dates, schedule, projects, dependencies, and history.
 - Long-press task actions queue/unqueue, move between Focus and Queue, and reorder.

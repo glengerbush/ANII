@@ -133,12 +133,28 @@ class Offline(private val context: Context, private val server: String,
         val uri = Uri.parse("https://local/?$params")
         return JSONObject(uri.queryParameterNames.associateWith { uri.getQueryParameter(it) })
     }
+    private suspend fun readView(state: JSONObject, day: String, screen: String, params: String, profile: Int) =
+        JSONObject(run(state, args("type" to "view", "day" to day, "profileId" to profile,
+            "view" to screen, "query" to query(params))))
+
     suspend fun view(screen: String, params: String, profile: Int) = access { state ->
+        null to state?.let { Snapshot(readView(it, today(it), screen, params, profile)) }
+    }
+
+    // Build all five tabs from one SQLite read, with one profile and date.
+    // Custom Calendar ranges and history have their own query, but still show
+    // the bottom bar and must allow an immediate return to any default tab.
+    suspend fun screens(screen: String, params: String, profile: Int) = access { state ->
         null to state?.let {
-            Snapshot(JSONObject(run(it,args("type" to "view","day" to today(it),"profileId" to profile,
-                "view" to screen,"query" to query(params)))))
+            val day = today(it)
+            val tabs = if (screen in planningTabs || screen == "completed")
+                unpackTabs(readView(it, day, "tabs", "", profile)) else emptyMap()
+            val current = tabs[screen]?.takeIf { params.isEmpty() }
+                ?: Snapshot(readView(it, day, screen, params, profile))
+            current to tabs
         }
     }
+
     // Schedule only after the durable write. A worker starting immediately
     // can read the newly committed envelope without racing the foreground.
     private suspend fun <T> commit(mutate: suspend (JSONObject) -> Pair<JSONObject, T>): T =

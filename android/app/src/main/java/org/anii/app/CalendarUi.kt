@@ -26,6 +26,7 @@ import java.time.format.DateTimeFormatter
 
 @Composable fun CalendarScreen(model: AppModel, snapshot: Snapshot) {
     val data = snapshot.data
+    val byDay = remember(snapshot) { snapshot.tasks.groupBy { it.startDate } }
     val days = data.getJSONArray("days").let { a -> (0 until a.length()).map { a.getString(it) } }
     val view = data.text("view")
     val profile = data.text("selectedProfile")
@@ -59,7 +60,7 @@ import java.time.format.DateTimeFormatter
                         Spacer(Modifier.weight(1f))
                         return@repeat
                     }
-                    val scheduled = snapshot.tasks.count { it.startDate == day }
+                    val scheduled = byDay[day].orEmpty().size
                     val color = if (day == selectedDay) MaterialTheme.colorScheme.primaryContainer else if (index >= 5) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.background
                     Column(Modifier.weight(1f).heightIn(min = 56.dp).background(color).clickable { choice = day; if (scheduled == 0) scheduling = day }.padding(vertical = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(day.takeLast(2).toInt().toString(), color = if (day == snapshot.date) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
@@ -74,7 +75,7 @@ import java.time.format.DateTimeFormatter
                 IconButton(onClick = { scheduling = selectedDay }) { Icon(Icons.Outlined.Add, "Schedule task") }
             }
         }
-        val scheduled = snapshot.tasks.filter { it.startDate == selectedDay }
+        val scheduled = byDay[selectedDay].orEmpty()
         if (scheduled.isEmpty()) item { Text("Tap + to schedule a task.", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
         items(scheduled, key = { it.id }) { task -> ListItem(headlineContent = { Text(task.title) }, supportingContent = { Text("${task.assigneeName.ifBlank { task.assignment.label(snapshot.people) }}${if (task.completed) " · Completed" else ""}") }, modifier = Modifier.clickable { editing = task }) }
     }

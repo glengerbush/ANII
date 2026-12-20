@@ -15,6 +15,87 @@ import org.junit.Test
 /** Disposable server only. All reads and saves between sync calls are local. */
 class OfflineTest {
     private val target get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    private suspend fun withOfflinePlan(test: suspend (AppModel, Offline) -> Unit) {
+        val app = target.applicationContext as Application
+        val prefs = app.getSharedPreferences("connection", 0)
+        val previousServer = prefs.getString("server", null)
+        val previousProfile = prefs.getInt("profile", 0)
+        val source = "http://10.0.2.2:5197"
+        val server = "http://127.0.0.1:1"
+        val repo = Offline(app, server) {}
+        val original = Offline(app, source) {}
+        original.sync(1)
+        val state = original.state()!!.put("timeZone", "Etc/GMT+12")
+        app.openOrCreateDatabase("plans.db", 0, null).use { db ->
+            db.execSQL("INSERT OR REPLACE INTO plans(server,body) VALUES(?,?)", arrayOf(server,state.toString()))
+        }
+        prefs.edit().putString("server", server).putInt("profile", 1).commit()
+        val model = withContext(Dispatchers.Main) { AppModel(app) }
+        try {
+            settle(model)
+            test(model, repo)
+        } finally {
+            settle(model)
+            clearFixture(server)
+            prefs.edit().putString("server", previousServer).putInt("profile", previousProfile).commit()
+        }
+    }
+
+    private suspend fun settle(model: AppModel) = withTimeout(20000) {
+        while (withContext(Dispatchers.Main) { model.busy || model.syncing }) delay(25)
+    }
+
+    @Test fun offlineCaptureAcrossDateChange() = runBlocking {
+        withOfflinePlan { model, repo ->
+            val before = model.snapshot!!.date
+            val state = repo.state()!!.put("timeZone", "Pacific/Kiritimati")
+            target.openOrCreateDatabase("plans.db", 0, null).use { db ->
+                db.execSQL("UPDATE plans SET body=? WHERE server=?", arrayOf(state.toString(), model.server))
+            }
+            val today = repo.view("now", "", 1)!!.date
+            assertNotEquals(before, today)
+            val title = "Remember " + System.currentTimeMillis()
+            var visibleAtClose = false
+            withContext(Dispatchers.Main) {
+                model.changeTask(null, TaskChange.create(title, TaskLocation.Now)) {
+                    visibleAtClose = model.snapshot!!.tasks.any { it.title == title }
+                }
+            }
+            settle(model)
+            assertEquals("", model.error)
+            assertTrue("Dialog closed before local tabs were ready", visibleAtClose)
+            val reopened = Offline(target, model.server) {}
+            val added = reopened.view("now", "", 1)!!.tasks.single { it.title == title }
+            assertEquals(today, added.startDate)
+            assertTrue(added.pending)
+            withContext(Dispatchers.Main) {
+                model.navigate("backlog")
+                assertEquals(added.id, model.snapshot!!.tasks.single { it.title == title }.id)
+                model.navigate("calendar")
+                assertEquals(added.id, model.snapshot!!.tasks.single { it.title == title }.id)
+            }
+        }
+    }
+
+    @Test fun offlineTabsAreReadyImmediately() = runBlocking {
+        withOfflinePlan { model, _ ->
+            withContext(Dispatchers.Main) {
+                model.sync()
+                assertTrue(model.syncing)
+                for ((screen, field) in listOf(
+                    "backlog" to "filters", "chores" to "chores", "projects" to "completedProjects",
+                    "calendar" to "anchor", "now" to "dueChores"
+                )) {
+                    model.navigate(screen)
+                    assertFalse("$screen blocked input", model.busy)
+                    assertEquals(screen, model.screen)
+                    assertTrue("$screen missing $field", model.snapshot?.data?.has(field) == true)
+                }
+            }
+        }
+    }
+
     private fun clearFixture(server: String) {
         if (target.getDatabasePath("plans.db").exists()) {
             target.openOrCreateDatabase("plans.db", 0, null).use { db ->

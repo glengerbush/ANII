@@ -31,7 +31,9 @@ class AppModel @JvmOverloads constructor(application: Application, private val s
     var error by mutableStateOf(""); private set
     var sharedText by mutableStateOf("")
     var checkResult by mutableStateOf<PlanCheck?>(null)
-    private fun display(next: Snapshot?) {
+    private var tabs: Map<String, Snapshot> = emptyMap()
+    private fun display(next: Snapshot?, pages: Map<String, Snapshot> = emptyMap()) {
+        tabs = pages
         if (checkResult?.matches(next?.origin) != true) checkResult = null
         snapshot = next
         if (next != null) profileId = next.profileId
@@ -84,12 +86,15 @@ class AppModel @JvmOverloads constructor(application: Application, private val s
     private suspend fun showLocal(repo: Offline): Boolean {
         if (!planning) return false
         val before = Triple(screen,query,profileId)
-        val next = repo.view(screen,query,profileId) ?: return false
-        if (before == Triple(screen,query,profileId) && repo.belongsTo(server)) {
-            if (next.raw.text("redirect") == "projects") {
-                destination("projects")
-            }
-            display(next)
+        val (next, pages) = repo.screens(screen, query, profileId) ?: return false
+        if (!repo.belongsTo(server) || profileId != before.third) return true
+        // A tap may have changed tabs while sync was reading. Publish the
+        // refreshed batch on the selected tab without navigating back.
+        if (query.isEmpty() && screen in pages) {
+            display(pages.getValue(screen), pages)
+        } else if (screen == before.first && query == before.second) {
+            if (next.raw.text("redirect") == "projects") destination("projects")
+            display(next, pages)
         }
         return true
     }
@@ -203,7 +208,15 @@ class AppModel @JvmOverloads constructor(application: Application, private val s
     }
     fun navigate(view: String, params: String = "") {
         if (busy) return
-        destination(view, params); display(null); error = ""; refresh()
+        val ready = tabs[view]?.takeIf { params.isEmpty() }
+        destination(view, params)
+        error = ""
+        if (ready != null) {
+            display(ready, tabs)
+            return
+        }
+        display(null)
+        refresh()
     }
     fun switchProfile(id: Int) {
         if (busy) return
@@ -212,7 +225,7 @@ class AppModel @JvmOverloads constructor(application: Application, private val s
         if (screen == "calendar" && id != profileId && query.isNotEmpty()) {
             destination(screen, query.split('&').filterNot { it.startsWith("profile=") }.joinToString("&"))
         }
-        profileId = id; prefs.edit().putInt("profile", id).apply(); checkResult = null; snapshot = null; refresh()
+        profileId = id; prefs.edit().putInt("profile", id).apply(); display(null); refresh()
     }
     fun refresh() {
         if (server.isEmpty() || busy) return
@@ -240,15 +253,23 @@ class AppModel @JvmOverloads constructor(application: Application, private val s
             done: (JSONObject) -> Unit = {}) {
         if (busy) return
         val origin = snapshot?.origin
-        val date = snapshot?.date ?: ""
+        // A new task belongs to the day of capture, even if Android resumed
+        // yesterday's screen. The local planner (or server) supplies that day.
+        val creatingTask = (view == "now" && action == "quickAdd") ||
+            (action == "create" && (view == "backlog" || view == "project"))
+        val date = snapshot?.date.takeUnless { creatingTask }
         val planId = snapshot?.planId.orEmpty()
         val repo = local
         busy = true; error = ""; message = ""
         viewModelScope.launch {
             var saved = false
             try {
-                val payload = mapOf("profileId" to profileId.toString(), "planDate" to date) +
-                    (if (planId.isEmpty()) emptyMap() else mapOf("planId" to planId)) + fields
+                val payload = buildMap {
+                    put("profileId", profileId.toString())
+                    if (date != null) put("planDate", date)
+                    if (planId.isNotEmpty()) put("planId", planId)
+                    putAll(fields)
+                }
                 val device = view !in listOf("settings","chat") && action !in listOf("sanity","concern") && repo.state()!=null
                 val result = if (device) repo.save(view,params,profileId,action,payload) else api.act(view,params,action,payload)
                 if (action == "sanity") {
@@ -261,12 +282,18 @@ class AppModel @JvmOverloads constructor(application: Application, private val s
                     return@launch
                 }
                 saved = true
-                done(result)
                 if (device) {
-                    message = "Saved on this device"
-                    updateStatus(repo)
-                    showLocal(repo)
+                    // Close the editor in the same frame that publishes the
+                    // updated tabs. A failed read must still acknowledge the write.
+                    try {
+                        updateStatus(repo)
+                        showLocal(repo)
+                        message = "Saved on this device"
+                    } finally {
+                        done(result)
+                    }
                 } else {
+                    done(result)
                     message = if (result.has("aiError") && !result.isNull("aiError")) "Message saved. AI could not finish; retry from Capture." else "Saved"
                     display(api.read(screen,query))
                 }
